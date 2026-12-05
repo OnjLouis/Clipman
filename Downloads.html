@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download Clipman</title>
+  <style>
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      line-height: 1.55;
+      max-width: 48rem;
+      margin: 1.5rem auto;
+      padding: 0 1rem;
+      color: #111;
+      background: #fff;
+    }
+    h1, h2 {
+      line-height: 1.25;
+    }
+    h2 {
+      margin-top: 1.75rem;
+      border-top: 1px solid #ccc;
+      padding-top: 0.7rem;
+    }
+    nav ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem 1.8rem;
+      padding-left: 1.2rem;
+    }
+    a {
+      color: #0645ad;
+    }
+    a:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Download Clipman</h1>
+    <p>Choose your platform. Clipman versions can differ between platforms.</p>
+    <nav aria-label="Platforms">
+      <ul>
+        <li><a href="#windows">Windows</a></li>
+        <li><a href="#mac">macOS</a></li>
+        <li><a href="#linux">Linux</a></li>
+        <li><a href="#android">Android</a></li>
+        <li><a href="#ios">iPhone and iPad</a></li>
+        <li><a href="#server">Clipman Server</a></li>
+      </ul>
+    </nav>
+
+    <h2 id="windows">Windows</h2>
+    <p><a href="$windows_url">Download Clipman $windows_version for Windows (x64 ZIP)</a></p>
+    <p>Extract the ZIP into a folder you own and run <code>clipman.exe</code>.</p>
+
+    <h2 id="mac">macOS</h2>
+    <ul>
+      <li><a href="$mac_arm_url">Download Clipman $mac_arm_version for Apple Silicon Macs (ZIP)</a></li>
+      <li><a href="$mac_intel_url">Download Clipman $mac_intel_version for Intel Macs (ZIP)</a></li>
+    </ul>
+    <p>Unzip the download and move Clipman to Applications. Check <strong>About This Mac</strong> if you’re unsure which processor you have.</p>
+
+    <h2 id="linux">Linux</h2>
+    <p><a href="$linux_url">Download the Clipman $linux_version Linux desktop app (x86-64 tar.gz)</a></p>
+    <p>Extract the archive and run <code>./install.sh</code> from the extracted folder. Installation is per-user. The included <code>Manual.html</code> lists dependencies and explains how to connect to Clipman Server.</p>
+
+    <h2 id="android">Android</h2>
+    <p><a href="$android_url">Download Clipman $android_version for Android (APK)</a></p>
+    <p>Open the APK on your Android device and follow the installer prompts.</p>
+
+    <h2 id="ios">iPhone and iPad</h2>
+    <p><a href="https://apps.apple.com/app/clipman/id6793250105">Get Clipman for iPhone and iPad on the App Store</a></p>
+
+    <h2 id="server">Clipman Server</h2>
+    <p><a href="server/download.html">Download Clipman Server</a> to host your own clipboard sync.</p>
+
+    <h2>Help and release history</h2>
+    <ul>
+      <li><a href="getting-started.html">Getting Started guide</a></li>
+      <li><a href="manual.html">Clipman manual</a></li>
+      <li><a href="https://github.com/OnjLouis/Clipman/releases">All releases and source archives on GitHub</a></li>
+    </ul>
+  </main>
+</body>
+</html>

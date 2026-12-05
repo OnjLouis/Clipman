@@ -6,14 +6,16 @@ Clipman is designed around fast keyboard and screen-reader use. History is a rea
 
 ## Get Clipman
 
-**Using Windows 3.1.14 or earlier?** In Clipman, use **Help → Check for Updates** to upgrade to 3.1.15. This one-time upgrade uses the older updater. Clipman verifies publisher signatures on subsequent updates. You can also [download Clipman 3.1.15 for Windows directly](https://github.com/OnjLouis/Clipman/releases/download/v3.1.15/Clipman-Windows-x64-3.1.15.zip).
-
-- [Browse current Windows, macOS, Linux, Android, and server downloads](https://github.com/OnjLouis/Clipman/releases).
+- [Download Clipman by platform](https://onjlouis.github.io/Clipman/downloads.html).
+- [Find the prebuilt Linux desktop app (x86-64)](https://onjlouis.github.io/Clipman/downloads.html#linux).
 - [Download the latest Clipman Server package](https://onjlouis.github.io/Clipman/server/download.html).
 - [Download Clipman for iPhone and iPad from the App Store](https://apps.apple.com/app/clipman/id6793250105).
 - [Follow the Getting Started guide, with step-by-step examples for screen-reader users](https://onjlouis.github.io/Clipman/getting-started.html).
 - [Read the complete Clipman manual](https://onjlouis.github.io/Clipman/manual.html).
 - [Read the Clipman Server manual](https://onjlouis.github.io/Clipman/server/manual.html).
+- [Browse all release notes and source archives](https://github.com/OnjLouis/Clipman/releases).
+
+**Using Windows 3.1.14 or earlier?** In Clipman, use **Help → Check for Updates** to upgrade to 3.1.15. This one-time upgrade uses the older updater. Clipman verifies publisher signatures on subsequent updates. You can also [download Clipman 3.1.15 for Windows directly](https://github.com/OnjLouis/Clipman/releases/download/v3.1.15/Clipman-Windows-x64-3.1.15.zip).
 
 Windows is portable, macOS has signed and notarized Apple Silicon and Intel builds, Linux includes a per-user installer, and the mobile apps use the normal platform installation flow. Clipman Server is a separate, optional download; ordinary Clipman does not require it.
 

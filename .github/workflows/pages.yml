@@ -7,9 +7,13 @@ on:
     paths:
       - Manual.html
       - GettingStarted.html
+      - Downloads.html
       - ClipmanServer/Manual.html
+      - .github/pages/**
       - .github/workflows/pages.yml
       - README.md
+  release:
+    types: [published, edited]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +34,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && 'main' || github.sha }}
 
       - name: Prepare manual site
         env:
@@ -49,8 +55,14 @@ jobs:
           install -m 0644 ClipmanServer/Manual.html "$site/server/Manual.html"
           install -m 0644 ClipmanServer/Manual.html "$site/server/manual.html"
 
-          release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq \
-            '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("server-v")))] | sort_by(.published_at) | reverse | .[0]')"
+          releases="$RUNNER_TEMP/clipman-releases.json"
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --slurp > "$releases"
+          python3 -B -m unittest discover -s .github/pages
+          python3 -B .github/pages/render_downloads.py "$releases" Downloads.html "$site/downloads.html" "$GITHUB_REPOSITORY"
+
+          release_json="$(jq 'add |
+            [.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("server-v")))] |
+            sort_by(.published_at) | reverse | .[0]' "$releases")"
           tag="$(jq -r '.tag_name // empty' <<<"$release_json")"
           if [[ ! "$tag" =~ ^server-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "No valid published Clipman Server release was found." >&2
