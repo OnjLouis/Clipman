@@ -63,6 +63,22 @@ final class EmbeddedImageTests: XCTestCase {
         XCTAssertEqual(EmbeddedImageCodec.recognize(payload.richText), image)
     }
 
+    @MainActor
+    func testImageViewerSkipsTheGeneratedIdentityButKeepsClipboardText() throws {
+        let payload = try EmbeddedImageCodec.makePayload(
+            data: makePNG(width: 8, height: 8),
+            suggestedFilename: "test-photo.png"
+        )
+        let image = ClipEntry(Text: payload.text, RichText: payload.richText)
+        XCTAssertEqual(EntryView(entry: image).clipboardTextLines, [])
+
+        let imageWithCaption = ClipEntry(Text: "My caption\nSecond line", RichText: payload.richText)
+        XCTAssertEqual(EntryView(entry: imageWithCaption).clipboardTextLines, ["My caption", "Second line"])
+
+        let plain = ClipEntry(Text: payload.text)
+        XCTAssertEqual(EntryView(entry: plain).clipboardTextLines, [payload.text])
+    }
+
     func testMetadataIsPreservedWhenOriginalJPEGIsAlreadyWithinBounds() throws {
         let original = try makeJPEGWithMetadata()
         let payload = try EmbeddedImageCodec.makePayload(data: original, suggestedFilename: "metadata.jpg")

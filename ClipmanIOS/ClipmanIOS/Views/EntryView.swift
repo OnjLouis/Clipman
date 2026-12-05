@@ -17,6 +17,7 @@ struct EntryView: View {
     }
 
     var body: some View {
+        let lines = clipboardTextLines
         NavigationStack {
             RememberedList(
                 coordinateSpace: readingSpace,
@@ -25,12 +26,14 @@ struct EntryView: View {
                 remember: { app.readingState.viewerAnchor = $0 },
                 onRestore: restoreReadingFocus
             ) {
-                Section("Clipboard text") {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        Text(line)
-                            .textSelection(.enabled)
-                            .readingPositionRow("text-\(index)", in: readingSpace)
-                            .accessibilityFocused($focusedRowID, equals: "text-\(index)")
+                if !lines.isEmpty {
+                    Section("Clipboard text") {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            Text(line)
+                                .textSelection(.enabled)
+                                .readingPositionRow("text-\(index)", in: readingSpace)
+                                .accessibilityFocused($focusedRowID, equals: "text-\(index)")
+                        }
                     }
                 }
                 if let embeddedImage, let image = UIImage(data: embeddedImage.data) {
@@ -43,7 +46,7 @@ struct EntryView: View {
                                 .scaledToFit()
                                 .frame(maxWidth: .infinity)
                         }
-                        .accessibilityLabel("View larger image: \(embeddedImage.altText)")
+                        .accessibilityLabel("View larger image")
                         .readingPositionRow("image", in: readingSpace)
                         .accessibilityFocused($focusedRowID, equals: "image")
                     }
@@ -114,15 +117,17 @@ struct EntryView: View {
     }
 
     private var readingRowIDs: [String] {
-        lines.indices.map { "text-\($0)" }
+        clipboardTextLines.indices.map { "text-\($0)" }
             + (embeddedImage == nil ? [] : ["image"])
             + links.indices.map { "link-\($0)" }
             + metadataLines.indices.map { "detail-\($0)" }
     }
 
-    private var lines: [String] {
-        let split = entry.Text.components(separatedBy: .newlines)
-        return split.isEmpty ? [entry.Text] : split
+    var clipboardTextLines: [String] {
+        if let image = embeddedImage, entry.Text == EmbeddedImageCodec.identityText(for: image) {
+            return []
+        }
+        return entry.Text.components(separatedBy: .newlines)
     }
 
     private var metadataLines: [String] {

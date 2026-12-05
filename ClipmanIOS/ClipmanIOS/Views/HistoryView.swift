@@ -544,8 +544,10 @@ private struct HistoryEntryRow: View, Equatable {
                     }
                 }
             }
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel(entry.accessibilityLabelText(preview: preview))
             .accessibilityHint("Double tap to copy to clipboard.")
+            .accessibilityAddTraits(.isButton)
             .accessibilityAction(.default, copy)
             .namedLinkAccessibilityAction(enabled: showsCopyLinkAlternative, label: "Copy Link", action: copyLinkOnly)
             .namedLinkAccessibilityAction(enabled: showsCopyNameAndLinkAlternative, action: copyNameAndLink)
