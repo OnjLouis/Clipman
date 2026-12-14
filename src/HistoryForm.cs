@@ -7,7 +7,9 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using Interlocked = System.Threading.Interlocked;
 
 namespace Clipman
 {
@@ -78,6 +80,9 @@ namespace Clipman
         private bool updatingGroupFilter;
         private bool listPositionSaveFailureLogged;
         private bool settingSteadyStatus;
+        private int storeReloadPending;
+        private Task pendingHistoryChange;
+        private PendingMove pendingMove;
         private readonly HashSet<string> linkTitleFetches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private sealed class RenderedHistoryRow
@@ -85,6 +90,47 @@ namespace Clipman
             public string[] Cells;
             public object Value;
             public bool IsSeparator;
+        }
+
+        private sealed class PendingMove
+        {
+            private readonly Queue<int> directions = new Queue<int>();
+            private bool finished;
+            public readonly string Tab;
+            public readonly List<string> EntryIds;
+            public readonly List<ClipEntry> ViewEntries;
+
+            public PendingMove(string tab, List<string> entryIds, List<ClipEntry> viewEntries)
+            {
+                Tab = tab;
+                EntryIds = entryIds;
+                ViewEntries = viewEntries;
+            }
+
+            public bool TryAdd(int direction)
+            {
+                lock (directions)
+                {
+                    if (finished) return false;
+                    directions.Enqueue(direction);
+                    return true;
+                }
+            }
+
+            public int[] TakeSteps()
+            {
+                lock (directions)
+                {
+                    if (directions.Count == 0)
+                    {
+                        finished = true;
+                        return null;
+                    }
+                    var steps = directions.ToArray();
+                    directions.Clear();
+                    return steps;
+                }
+            }
         }
 
         public HistoryForm(ClipStore store, AppSettings settings, Action saveSettings, Action refreshHotkeys, Action<ClipEntry> copyEntry, Action<List<ClipEntry>> copyEntries, Func<string, List<ClipEntry>, bool> copyPlainText, Action pasteIntoPreviousApplication, Action saveCurrentClipboard, Func<List<ClipboardEventSummary>> recentClipboardEvents, Func<List<string>, int> deleteRecentClipboardEvents, Func<int> clearRecentClipboardEvents, Func<int> removeUnavailableRecentClipboardEvents, Func<string, bool> toggleRecentClipboardEventPinned, Action<List<string>, int> moveRecentClipboardEvents, Func<bool> clearTextHistory, Action showPreferences, Action showSecrets, Action toggleActive, Action exitApp, Action playSkipSound, Func<string> diagnosticsText, Func<string> steadyStatusText)
@@ -301,8 +347,25 @@ namespace Clipman
             Reload(null, -1);
         }
 
+        public void QueueStoreReload()
+        {
+            if (Interlocked.Exchange(ref storeReloadPending, 1) != 0) return;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (Interlocked.Exchange(ref storeReloadPending, 0) != 0 && pendingHistoryChange == null) Reload();
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                Interlocked.Exchange(ref storeReloadPending, 0);
+            }
+        }
+
         public void RefreshFileClipboardEvents()
         {
+            if (pendingMove != null && pendingMove.Tab == HistoryTabs.Files) return;
             RefreshFileClipboardEvents(-1);
         }
 
@@ -369,21 +432,7 @@ namespace Clipman
             {
                 for (var rowIndex = 0; rowIndex < rows.Count && same; rowIndex++)
                 {
-                    var current = target.Items[rowIndex];
-                    var expected = rows[rowIndex];
-                    if ((current.Tag == null) != expected.IsSeparator || current.SubItems.Count != expected.Cells.Length)
-                    {
-                        same = false;
-                        break;
-                    }
-                    for (var cellIndex = 0; cellIndex < expected.Cells.Length; cellIndex++)
-                    {
-                        if (!string.Equals(current.SubItems[cellIndex].Text, expected.Cells[cellIndex], StringComparison.Ordinal))
-                        {
-                            same = false;
-                            break;
-                        }
-                    }
+                    same = RenderedCellsMatch(target.Items[rowIndex], rows[rowIndex]);
                 }
             }
 
@@ -420,8 +469,127 @@ namespace Clipman
             return true;
         }
 
-        private void Reload(string preferredSelectedId, int preferredIndex)
+        private static bool RenderedCellsMatch(ListViewItem current, RenderedHistoryRow expected)
         {
+            if ((current.Tag == null) != expected.IsSeparator || current.SubItems.Count != expected.Cells.Length)
+                return false;
+            for (var index = 0; index < expected.Cells.Length; index++)
+            {
+                if (!string.Equals(current.SubItems[index].Text, expected.Cells[index], StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool TryKeepHistoryRowsAfterDeletion(List<RenderedHistoryRow> rows)
+        {
+            if (rows.Count >= list.Items.Count) return false;
+            var remove = new List<int>();
+            var kept = 0;
+            for (var index = 0; index < list.Items.Count; index++)
+            {
+                var current = list.Items[index];
+                var expected = kept < rows.Count ? rows[kept] : null;
+                var clip = current.Tag as ClipEntry;
+                var expectedClip = expected == null ? null : expected.Value as ClipEntry;
+                if (expected != null &&
+                    (expected.IsSeparator || (clip != null && expectedClip != null && clip.Id == expectedClip.Id)) &&
+                    RenderedCellsMatch(current, expected))
+                {
+                    kept++;
+                }
+                else
+                {
+                    remove.Add(index);
+                }
+            }
+            if (kept != rows.Count) return false;
+
+            list.BeginUpdate();
+            try
+            {
+                for (var index = remove.Count - 1; index >= 0; index--)
+                    list.Items.RemoveAt(remove[index]);
+                for (var index = 0; index < rows.Count; index++)
+                    list.Items[index].Tag = rows[index].Value;
+            }
+            finally
+            {
+                list.EndUpdate();
+            }
+            return true;
+        }
+
+        private bool TryReorderNativeHistoryRows(List<RenderedHistoryRow> rows)
+        {
+            if (rows.Count != list.Items.Count) return false;
+            var existing = new Dictionary<string, ListViewItem>(StringComparer.Ordinal);
+            foreach (ListViewItem row in list.Items)
+            {
+                var entry = row.Tag as ClipEntry;
+                if (entry == null) continue;
+                if (string.IsNullOrEmpty(entry.Id) || existing.ContainsKey(entry.Id)) return false;
+                existing.Add(entry.Id, row);
+            }
+
+            var reordered = new List<ListViewItem>(rows.Count);
+            var firstChanged = rows.Count;
+            var lastChanged = -1;
+            for (var index = 0; index < rows.Count; index++)
+            {
+                var expected = rows[index];
+                var current = list.Items[index];
+                ListViewItem matching;
+                if (expected.IsSeparator)
+                {
+                    if (current.Tag != null) return false;
+                    matching = current;
+                }
+                else
+                {
+                    var entry = (ClipEntry)expected.Value;
+                    if (string.IsNullOrEmpty(entry.Id) || !existing.TryGetValue(entry.Id, out matching)) return false;
+                    existing.Remove(entry.Id);
+                }
+                if (matching.SubItems.Count != expected.Cells.Length) return false;
+                if (!ReferenceEquals(current, matching))
+                {
+                    firstChanged = Math.Min(firstChanged, index);
+                    lastChanged = index;
+                }
+                reordered.Add(matching);
+            }
+            if (lastChanged < 0) return false;
+
+            list.BeginUpdate();
+            try
+            {
+                for (var index = lastChanged; index >= firstChanged; index--)
+                    list.Items.RemoveAt(index);
+                for (var index = firstChanged; index <= lastChanged; index++)
+                    list.Items.Insert(index, reordered[index]);
+                for (var index = 0; index < reordered.Count; index++)
+                {
+                    var item = reordered[index];
+                    item.Tag = rows[index].Value;
+                    for (var column = 0; column < rows[index].Cells.Length; column++)
+                    {
+                        var cell = rows[index].Cells[column];
+                        if (!string.Equals(cell, item.SubItems[column].Text, StringComparison.Ordinal))
+                            item.SubItems[column].Text = cell;
+                    }
+                }
+            }
+            finally
+            {
+                list.EndUpdate();
+            }
+            return true;
+        }
+
+        private void Reload(string preferredSelectedId, int preferredIndex, bool keepReorderedRows = false)
+        {
+            Interlocked.Exchange(ref storeReloadPending, 0);
             UpdateMenuHotkeys();
             RefreshGroupFilterItems();
             RefreshFileClipboardEvents();
@@ -439,10 +607,11 @@ namespace Clipman
             }
             var rows = new List<RenderedHistoryRow>();
             var insertedSeparator = false;
+            var hasPinned = entries.Any(entry => entry.Pinned);
             var pinnedEntryPosition = 0;
             foreach (var entry in entries)
             {
-                if (!entry.Pinned && !insertedSeparator && entries.Any(e => e.Pinned))
+                if (!entry.Pinned && !insertedSeparator && hasPinned)
                 {
                     rows.Add(new RenderedHistoryRow
                     {
@@ -465,7 +634,8 @@ namespace Clipman
                     Value = entry
                 });
             }
-            if (!ApplyRenderedRows(list, rows))
+            if (!(keepReorderedRows && TryReorderNativeHistoryRows(rows)) &&
+                !TryKeepHistoryRowsAfterDeletion(rows) && !ApplyRenderedRows(list, rows))
             {
                 ShowSteadyStatus();
                 return;
@@ -535,7 +705,7 @@ namespace Clipman
 
         private void ShowSteadyStatus()
         {
-            if (statusText == null) return;
+            if (statusText == null || pendingHistoryChange != null) return;
             statusResetTimer.Stop();
             var state = steadyStatusText == null ? "Ready." : (steadyStatusText() ?? string.Empty).Trim();
             if (state.Length > 0 && !state.EndsWith(".", StringComparison.Ordinal)) state += ".";
@@ -2263,17 +2433,7 @@ namespace Clipman
                 return;
             }
 
-            var selectedIds = selected.Select(e => e.Id).ToList();
-            if (moveRecentClipboardEvents != null)
-            {
-                moveRecentClipboardEvents(selectedIds, direction);
-            }
-            settings.FileHistorySortMode = "Manual";
-            settings.FileHistorySortDescending = false;
-            saveSettings();
-            RefreshFileClipboardEvents();
-            RestoreFileEventSelection(selectedIds);
-            statusText.Text = direction < 0 ? "Moved selected file-history event or events up." : "Moved selected file-history event or events down.";
+            MoveHistorySelection(selected.Select(e => e.Id).ToList(), selected[0].Pinned, direction, true);
         }
 
         private void ClearFileClipboardHistory()
@@ -2693,8 +2853,13 @@ namespace Clipman
             SetGroupFilter(groups[position]);
         }
 
-        private void DeleteSelected()
+        private async void DeleteSelected()
         {
+            if (pendingHistoryChange != null)
+            {
+                statusText.Text = "Finishing the previous history change.";
+                return;
+            }
             if (list.SelectedItems.Count == 0) return;
             var selectedEntries = SelectedEntries();
             var preferredIndex = list.SelectedItems.Cast<ListViewItem>()
@@ -2720,9 +2885,45 @@ namespace Clipman
                 return;
             }
             SaveListPositionIndex(preferredIndex);
-            store.DeleteMany(ids);
+            statusText.Text = "Deleting selected clipboard entries…";
+            var deletion = Task.Run(() => store.DeleteMany(ids));
+            pendingHistoryChange = deletion;
+            int removed;
+            try
+            {
+                removed = await deletion;
+            }
+            catch (Exception ex)
+            {
+                ReportDeletionFailure(ex);
+                if (!IsDisposed) statusText.Text = "Could not finish deleting the selected entries.";
+                return;
+            }
+            finally
+            {
+                pendingHistoryChange = null;
+            }
+            if (IsDisposed) return;
             Reload(null, preferredIndex);
-            statusText.Text = "Deleted " + ids.Count + " clipboard entry or entries.";
+            statusText.Text = removed == 1 ? "Deleted one clipboard entry." : "Deleted " + removed + " clipboard entries.";
+        }
+
+        public void WaitForPendingHistoryChange()
+        {
+            if (pendingHistoryChange == null) return;
+            try
+            {
+                pendingHistoryChange.GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog("Clipman could not complete a pending history change before closing or switching storage.", ex);
+            }
+        }
+
+        private static void ReportDeletionFailure(Exception ex)
+        {
+            Program.WriteRuntimeLog("Clipman could not finish deleting the selected clipboard entries.", ex);
         }
 
         private void CutSelected()
@@ -3169,20 +3370,93 @@ namespace Clipman
                 return;
             }
 
-            if (!selectedEntries[0].Pinned)
+            MoveHistorySelection(selectedIds, selectedEntries[0].Pinned, direction, false);
+        }
+
+        private async void MoveHistorySelection(List<string> selectedIds, bool pinned, int direction, bool files)
+        {
+            var tab = CurrentHistoryTab();
+            if (pendingHistoryChange != null)
+            {
+                var queued = pendingMove != null && pendingMove.Tab == tab &&
+                    (files || ReferenceEquals(pendingMove.ViewEntries, entries)) &&
+                    pendingMove.EntryIds.SequenceEqual(selectedIds) && pendingMove.TryAdd(direction);
+                if (!queued) statusText.Text = "Finishing the previous history change.";
+                return;
+            }
+
+            var descending = !pinned && settings.SortDescending;
+            if (files && (settings.FileHistorySortMode != "Manual" || settings.FileHistorySortDescending))
+            {
+                settings.FileHistorySortMode = "Manual";
+                settings.FileHistorySortDescending = false;
+                saveSettings();
+            }
+            else if (!files && !pinned && settings.SortMode != "Manual")
             {
                 settings.SortMode = "Manual";
                 saveSettings();
             }
 
-            var visibleOrder = entries
-                .Where(entry => entry.Pinned == selectedEntries[0].Pinned)
-                .Select(entry => entry.Id)
-                .ToList();
-            store.MoveEntries(selectedIds, direction, visibleOrder);
-            Reload();
-            RestoreSelection(selectedIds);
-            statusText.Text = direction < 0 ? "Moved selected entry or entries up." : "Moved selected entry or entries down.";
+            var move = new PendingMove(tab, selectedIds, entries);
+            move.TryAdd(direction);
+            pendingMove = move;
+            var visibleOrder = files ? null : entries.Where(entry => entry.Pinned == pinned).Select(entry => entry.Id).ToList();
+            statusText.Text = "Moving selected entries…";
+            var work = Task.Run(() =>
+            {
+                var moved = false;
+                int[] steps;
+                while ((steps = move.TakeSteps()) != null)
+                {
+                    if (files)
+                    {
+                        foreach (var step in steps)
+                            if (moveRecentClipboardEvents != null) moveRecentClipboardEvents(selectedIds, step);
+                        moved = true;
+                    }
+                    else
+                    {
+                        var updatedOrder = store.MoveEntriesInSteps(selectedIds, steps, visibleOrder, descending);
+                        if (updatedOrder != null)
+                        {
+                            visibleOrder = updatedOrder;
+                            moved = true;
+                        }
+                    }
+                }
+                return moved;
+            });
+            pendingHistoryChange = work;
+            bool didMove;
+            try
+            {
+                didMove = await work;
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog("Clipman could not finish moving the selected history entries.", ex);
+                if (!IsDisposed) statusText.Text = "Could not finish moving the selected entries.";
+                return;
+            }
+            finally
+            {
+                pendingHistoryChange = null;
+                pendingMove = null;
+            }
+            if (IsDisposed) return;
+
+            var sameTab = CurrentHistoryTab() == tab;
+            var restoreSelection = sameTab && (files
+                ? SelectedFileClipboardEvents().Select(entry => entry.Id).SequenceEqual(selectedIds)
+                : SelectedEntries().Select(entry => entry.Id).SequenceEqual(selectedIds));
+            Reload(null, -1, !files && sameTab);
+            if (restoreSelection)
+            {
+                if (files) RestoreFileEventSelection(selectedIds);
+                else if (selectedIds.Count > 1) RestoreSelection(selectedIds);
+            }
+            if (sameTab) statusText.Text = didMove ? "Moved selected entries." : "The selected entries cannot move farther in that direction.";
         }
 
         private string PinMenuText()
@@ -4201,10 +4475,8 @@ namespace Clipman
         {
             if (index < 0 || index >= list.Items.Count) return;
             list.SelectedItems.Clear();
-            foreach (ListViewItem item in list.Items)
-            {
-                item.Focused = false;
-            }
+            var focused = list.FocusedItem;
+            if (focused != null) focused.Focused = false;
             list.Items[index].Selected = true;
             list.Items[index].Focused = true;
             list.Items[index].EnsureVisible();

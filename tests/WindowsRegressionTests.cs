@@ -21,6 +21,7 @@ namespace Clipman.Tests
         private static int Main()
         {
             Run("multi-copy marks selected entries with one save", MultiCopyMarksEntriesWithOneSave);
+            Run("queued copy timestamps flush to the correct history", QueuedCopyTimestampsFlushToTheCorrectHistory);
             Run("clearing shared history prevents a stale device from bringing it back", ClearHistorySurvivesStaleDevice);
             Run("merge timing retains the original clipboard notification time", MergeTimingRetainsNotificationTime);
             Run("native queued copies retain merge timing through a stalled UI", NativeQueuedCopiesRetainMergeTiming);
@@ -73,6 +74,7 @@ namespace Clipman.Tests
             Run("embedded image file-drop cache cleanup is bounded", EmbeddedImageFileDropCacheCleanupIsBounded);
             Run("copied image files use the bounded Rich Text image path", CopiedImageFilesUseBoundedRichTextPath);
             Run("Quick Paste snapshots avoid opaque OLE clipboard formats", QuickPasteSnapshotAvoidsOpaqueOleFormats);
+            Run("Quick Paste can defer lookups while history storage is busy", QuickPasteCanDeferBusyHistoryLookups);
             Run("single-modifier hotkey warning preference defaults and round trips", SingleModifierHotkeyWarningPreferenceDefaultsAndRoundTrips);
             Run("Quick Clip settings and manual entries round trip", QuickClipSettingsAndManualEntriesRoundTrip);
             Run("startup capture preserves existing clip ownership", StartupCapturePreservesExistingClipOwnership);
@@ -81,6 +83,9 @@ namespace Clipman.Tests
             Run("history window constructs before an entry is selected", HistoryWindowConstructsWithoutSelection);
             Run("history explanations are reserved for F1 help", HistoryExplanationsAreReservedForHelp);
             Run("unchanged history reloads keep native rows stable", UnchangedHistoryReloadsKeepNativeRowsStable);
+            Run("deleting history rows preserves surviving native rows", DeletingHistoryRowsPreservesSurvivingNativeRows);
+            Run("confirmed deletion returns before storage can finish", ConfirmedDeletionReturnsBeforeStorageCanFinish);
+            Run("history moves queue behind storage and keep keyboard selection", HistoryMovesQueueBehindStorage);
             Run("name and content copy formatting is deterministic", NameAndContentCopyFormattingIsDeterministic);
             Run("multiple-entry separators are configurable", MultipleEntrySeparatorsAreConfigurable);
             Run("bursts of Windows clipboard notifications settle on the newest sequence", ClipboardNotificationsSettleOnNewestSequence);
@@ -3239,13 +3244,201 @@ namespace Clipman.Tests
             }
         }
 
+        private static void QueuedCopyTimestampsFlushToTheCorrectHistory()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var originalPath = Path.Combine(directory, "original.clipdb");
+                var nextPath = Path.Combine(directory, "next.clipdb");
+                var original = new ClipEntry { Id = "same-id", Text = "Original", LastUsedUnixMs = 1 };
+                var next = new ClipEntry { Id = "same-id", Text = "Next", LastUsedUnixMs = 1 };
+                ClipDatabaseFile.SaveAtomic(originalPath, new ClipDatabase { Entries = new List<ClipEntry> { original } });
+                ClipDatabaseFile.SaveAtomic(nextPath, new ClipDatabase { Entries = new List<ClipEntry> { next } });
+                using (var store = new ClipStore(originalPath))
+                {
+                    store.QueueLastUsedSave(new[] { original.Id });
+                    store.SetDatabasePath(nextPath);
+                    Assert(ClipDatabaseFile.Load(originalPath).Entries.Single().LastUsedUnixMs > 1,
+                        "Moving history lost the previous pending copy timestamp.");
+                    Assert(store.GetEntryById(next.Id).LastUsedUnixMs == 1,
+                        "A pending copy timestamp changed the entry in the new history.");
+                    store.QueueLastUsedSave(new[] { next.Id });
+                }
+                Assert(ClipDatabaseFile.Load(nextPath).Entries.Single().LastUsedUnixMs > 1,
+                    "Application shutdown lost a pending copy timestamp.");
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void ConfirmedDeletionReturnsBeforeStorageCanFinish()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var path = Path.Combine(directory, "history.clipdb");
+                using (var store = new ClipStore(path))
+                {
+                    store.AddManualEntry("Delete later", string.Empty, string.Empty, false, false, string.Empty, 100, 0);
+                    using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>(),
+                        new AppSettings { ConfirmDeletions = false }))
+                    {
+                        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var list = (ListView)typeof(HistoryForm).GetField("list", instance).GetValue(form);
+                        var lockObject = typeof(ClipStore).GetField("sync", instance).GetValue(store);
+                        form.Show();
+                        list.Items[0].Selected = true;
+                        var id = ((ClipEntry)list.Items[0].Tag).Id;
+                        lock (lockObject)
+                        {
+                            typeof(HistoryForm).GetMethod("DeleteSelected", instance).Invoke(form, null);
+                            Assert(store.GetEntryById(id) != null && list.Items.Count == 1,
+                                "The confirmed deletion finished synchronously while storage was busy.");
+                        }
+                        Assert(WaitUntil(() => { Application.DoEvents(); return list.Items.Count == 0; }, 5000),
+                            "The completed deletion did not refresh the history list.");
+                        Assert(ClipDatabaseFile.Load(path).Entries.Count == 0,
+                            "The history view showed deletion before it was saved.");
+                    }
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void QuickPasteCanDeferBusyHistoryLookups()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                using (var store = new ClipStore(Path.Combine(directory, "history.clipdb")))
+                using (var entered = new ManualResetEventSlim())
+                using (var unblock = new ManualResetEventSlim())
+                {
+                    var clip = store.AddManualEntry("Quick Paste target", string.Empty, string.Empty, false, false, string.Empty, 100, 0);
+                    var storageLock = typeof(ClipStore).GetField("sync", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(store);
+                    var worker = new Thread(() =>
+                    {
+                        lock (storageLock)
+                        {
+                            entered.Set();
+                            unblock.Wait();
+                        }
+                    });
+                    worker.Start();
+                    try
+                    {
+                        Assert(entered.Wait(5000), "Test storage worker did not acquire the history lock.");
+                        ClipEntry found;
+                        Assert(!store.TryGetEntryById(clip.Id, out found) && found == null,
+                            "A busy history lookup must defer instead of returning a stale clipboard entry.");
+                    }
+                    finally
+                    {
+                        unblock.Set();
+                        worker.Join();
+                    }
+                    ClipEntry ready;
+                    Assert(store.TryGetEntryById(clip.Id, out ready) && ready != null && ready.Text == clip.Text,
+                        "The lookup could not find the current clipboard entry after storage became available.");
+                    Assert(store.TryGetEntryById("missing", out ready) && ready == null,
+                        "A missing target was incorrectly reported as busy.");
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void HistoryMovesQueueBehindStorage()
+        {
+            foreach (var descending in new[] { false, true })
+            {
+                var directory = NewRegressionDirectory();
+                try
+                {
+                    var path = Path.Combine(directory, "history.clipdb");
+                    using (var store = new ClipStore(path))
+                    {
+                        for (var i = 0; i < 5; i++)
+                            store.AddManualEntry("Move fixture " + i, string.Empty, string.Empty, false, false, string.Empty, 100, 0);
+                        var original = store.GetEntries("Manual", "All", descending);
+                        var moved = original[2];
+                        using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>(),
+                            new AppSettings { SortMode = "Manual", SortDescending = descending }))
+                        {
+                            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                            var list = (ListView)typeof(HistoryForm).GetField("list", instance).GetValue(form);
+                            var move = typeof(HistoryForm).GetMethod("MoveSelected", instance);
+                            var storageLock = typeof(ClipStore).GetField("sync", instance).GetValue(store);
+                            form.Show();
+                            var movedRow = list.Items[2];
+                            var unaffectedRow = list.Items[4];
+                            list.SelectedItems.Clear();
+                            list.Items[2].Selected = true;
+                            list.Items[2].Focused = true;
+                            lock (storageLock)
+                            {
+                                move.Invoke(form, new object[] { -1 });
+                                move.Invoke(form, new object[] { -1 });
+                                Assert(((ClipEntry)list.Items[2].Tag).Id == moved.Id,
+                                    "Move rebuilt History synchronously while storage was busy.");
+                            }
+                            Assert(WaitUntil(() => { Application.DoEvents(); return ((ClipEntry)list.Items[0].Tag).Id == moved.Id; }, 5000),
+                                "Two queued Up commands did not move the entry up twice in the displayed order.");
+                            Assert(list.SelectedItems.Count == 1 && list.Items[0].Selected && list.Items[0].Focused,
+                                "Completed moves did not preserve selection and keyboard focus.");
+                            Assert(ReferenceEquals(list.Items[0], movedRow) && ReferenceEquals(list.Items[4], unaffectedRow),
+                                "Moving the selection recreated native history rows.");
+                            var saved = ClipDatabaseFile.Load(path).Entries;
+                            var persisted = descending
+                                ? saved.OrderByDescending(entry => entry.ManualOrder)
+                                : saved.OrderBy(entry => entry.ManualOrder);
+                            Assert(persisted.Select(entry => entry.Id).SequenceEqual(
+                                new[] { moved.Id, original[0].Id, original[1].Id, original[3].Id, original[4].Id }),
+                                "The displayed order and saved manual order disagree.");
+                        }
+                    }
+                }
+                finally { Directory.Delete(directory, true); }
+            }
+        }
+
+        private static void DeletingHistoryRowsPreservesSurvivingNativeRows()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                using (var store = new ClipStore(Path.Combine(directory, "history.clipdb")))
+                {
+                    for (var i = 0; i < 4; i++)
+                        store.AddManualEntry("Deletion fixture " + i, string.Empty, string.Empty, false, false, string.Empty, 100, 0);
+                    using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>()))
+                    {
+                        var list = (ListView)typeof(HistoryForm)
+                            .GetField("list", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(form);
+                        var rows = list.Items.Cast<ListViewItem>().ToList();
+                        var deleted = new[] { ((ClipEntry)rows[0].Tag).Id, ((ClipEntry)rows[2].Tag).Id };
+
+                        Assert(store.DeleteMany(deleted) == 2, "The fixture did not delete both entries.");
+                        form.Reload();
+
+                        Assert(list.Items.Count == 2, "The history view kept deleted rows.");
+                        Assert(ReferenceEquals(rows[1], list.Items[0]) && ReferenceEquals(rows[3], list.Items[1]),
+                            "Deleting rows rebuilt the remaining native controls.");
+                        Assert(list.Items.Cast<ListViewItem>().All(row => !deleted.Contains(((ClipEntry)row.Tag).Id)),
+                            "A surviving row pointed to the wrong clip.");
+                    }
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
         private static HistoryForm CreateTestHistoryForm(
             ClipStore store,
-            Func<List<ClipboardEventSummary>> recentClipboardEvents)
+            Func<List<ClipboardEventSummary>> recentClipboardEvents,
+            AppSettings settings = null)
         {
             return new HistoryForm(
                 store,
-                new AppSettings(),
+                settings ?? new AppSettings(),
                 () => { },
                 () => { },
                 entry => { },

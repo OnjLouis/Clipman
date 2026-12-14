@@ -24,6 +24,10 @@ namespace Clipman
     internal sealed class ClipStore : IDisposable
     {
         private readonly object sync = new object();
+        private readonly object queuedUsesLock = new object();
+        private Dictionary<string, long> queuedUses = new Dictionary<string, long>(StringComparer.Ordinal);
+        private bool useWorkerScheduled;
+        private bool acceptingQueuedUses = true;
         private FileSystemWatcher watcher;
         private Timer reloadTimer;
         private Timer serverPollTimer;
@@ -188,6 +192,7 @@ namespace Clipman
 
             lock (sync)
             {
+                SaveQueuedUsesLocked();
                 DatabasePath = databasePath;
                 this.passwordProvider = passwordProvider ?? (() => string.Empty);
                 LoadLocked();
@@ -323,9 +328,30 @@ namespace Clipman
             if (string.IsNullOrWhiteSpace(id)) return null;
             lock (sync)
             {
-                var entry = database.Entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-                return entry == null ? null : Clone(entry);
+                return FindEntryLocked(id);
             }
+        }
+
+        internal bool TryGetEntryById(string id, out ClipEntry entry)
+        {
+            entry = null;
+            if (!Monitor.TryEnter(sync)) return false;
+            try
+            {
+                entry = FindEntryLocked(id);
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(sync);
+            }
+        }
+
+        private ClipEntry FindEntryLocked(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return null;
+            var entry = database.Entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+            return entry == null ? null : Clone(entry);
         }
 
         public ClipEntry GetNewestRemoteEntry(string localMachineName)
@@ -524,6 +550,77 @@ namespace Clipman
             }
         }
 
+        public void QueueLastUsedSave(IEnumerable<string> ids)
+        {
+            var usedAt = TimeUtil.NowUnixMs();
+            // Record clipboard use without waiting for a save or server transfer.
+            lock (queuedUsesLock)
+            {
+                if (!acceptingQueuedUses) return;
+                foreach (var id in ids)
+                {
+                    if (!string.IsNullOrEmpty(id)) queuedUses[id] = usedAt;
+                }
+                ScheduleLastUsedWorkerLocked();
+            }
+        }
+
+        private void ScheduleLastUsedWorkerLocked()
+        {
+            if (useWorkerScheduled || queuedUses.Count == 0 || !acceptingQueuedUses) return;
+            useWorkerScheduled = true;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    FlushLastUsedSaves();
+                }
+                catch (Exception ex)
+                {
+                    Program.WriteRuntimeLog("Clipman could not save the last-used timestamps.", ex);
+                }
+                finally
+                {
+                    lock (queuedUsesLock)
+                    {
+                        useWorkerScheduled = false;
+                        ScheduleLastUsedWorkerLocked();
+                    }
+                }
+            });
+        }
+
+        public void FlushLastUsedSaves()
+        {
+            lock (sync)
+            {
+                SaveQueuedUsesLocked();
+            }
+            RaiseStorageStateChangedIfPending();
+        }
+
+        private void SaveQueuedUsesLocked()
+        {
+            Dictionary<string, long> uses;
+            lock (queuedUsesLock)
+            {
+                if (queuedUses.Count == 0) return;
+                uses = queuedUses;
+                queuedUses = new Dictionary<string, long>(StringComparer.Ordinal);
+            }
+            var changed = false;
+            foreach (var entry in database.Entries)
+            {
+                long usedAt;
+                if (entry.Id != null && uses.TryGetValue(entry.Id, out usedAt) && entry.LastUsedUnixMs < usedAt)
+                {
+                    entry.LastUsedUnixMs = usedAt;
+                    changed = true;
+                }
+            }
+            if (changed) SaveLocked();
+        }
+
         public void Delete(string id)
         {
             lock (sync)
@@ -544,16 +641,10 @@ namespace Clipman
 
             lock (sync)
             {
-                var removedIds = database.Entries
-                    .Where(e => idSet.Contains(e.Id))
-                    .Select(e => new { e.Id, e.Text })
-                    .ToList();
+                var removedEntries = database.Entries.Where(e => idSet.Contains(e.Id)).ToList();
                 var removed = database.Entries.RemoveAll(e => idSet.Contains(e.Id));
                 if (removed == 0) return 0;
-                foreach (var removedEntry in removedIds)
-                {
-                    AddDeletedEntryLocked(removedEntry.Id, removedEntry.Text);
-                }
+                AddDeletionMarkersLocked(removedEntries);
                 SaveLocked();
                 OnChanged();
                 return removed;
@@ -566,22 +657,7 @@ namespace Clipman
             {
                 if (database.Entries.Count == 0) return !storageUnavailable;
 
-                var deletedAt = TimeUtil.NowUnixMs();
-                var device = CurrentMachineName();
-                var removed = database.Entries.Where(entry => !string.IsNullOrWhiteSpace(entry.Id)).ToList();
-                var removedIds = new HashSet<string>(removed.Select(entry => entry.Id), StringComparer.Ordinal);
-                if (database.DeletedEntries == null) database.DeletedEntries = new List<DeletedClipEntry>();
-                database.DeletedEntries.RemoveAll(marker => marker != null && removedIds.Contains(marker.Id));
-                foreach (var entry in removed)
-                {
-                    database.DeletedEntries.Add(new DeletedClipEntry
-                    {
-                        Id = entry.Id,
-                        TextHash = ComputeTextHash(entry.Text),
-                        DeletedUnixMs = deletedAt,
-                        SourceMachine = device
-                    });
-                }
+                AddDeletionMarkersLocked(database.Entries);
                 database.Entries.Clear();
                 SaveLocked();
                 OnChanged();
@@ -960,8 +1036,14 @@ namespace Clipman
 
         public void MoveEntries(IEnumerable<string> ids, int direction, IEnumerable<string> visibleIds)
         {
+            MoveEntriesInSteps(ids, new[] { direction }, visibleIds, false);
+        }
+
+        internal List<string> MoveEntriesInSteps(IEnumerable<string> ids, IEnumerable<int> directions,
+            IEnumerable<string> visibleIds, bool descending)
+        {
             var selectedIds = new HashSet<string>((ids ?? Enumerable.Empty<string>()).Where(id => !string.IsNullOrEmpty(id)));
-            if (selectedIds.Count == 0 || direction == 0) return;
+            if (selectedIds.Count == 0) return null;
             var visibleOrder = (visibleIds ?? Enumerable.Empty<string>())
                 .Where(id => !string.IsNullOrEmpty(id))
                 .Distinct()
@@ -971,42 +1053,50 @@ namespace Clipman
             {
                 NormalizeManualOrderLocked();
                 var selectedEntries = database.Entries.Where(e => selectedIds.Contains(e.Id)).ToList();
-                if (selectedEntries.Count == 0) return;
-                if (selectedEntries.Any(e => e.Pinned != selectedEntries[0].Pinned)) return;
+                if (selectedEntries.Count == 0) return null;
+                if (selectedEntries.Any(e => e.Pinned != selectedEntries[0].Pinned)) return null;
 
                 var pinnedBand = selectedEntries[0].Pinned;
                 var band = database.Entries
                     .Where(e => e.Pinned == pinnedBand)
                     .OrderBy(e => e.ManualOrder)
                     .ToList();
-                var ordered = visibleOrder.Count == 0
-                    ? band
-                    : visibleOrder
-                        .Select(id => band.FirstOrDefault(entry => entry.Id == id))
-                        .Where(entry => entry != null)
-                        .ToList();
-                var selected = ordered.Where(e => selectedIds.Contains(e.Id)).ToList();
-                if (selected.Count != selectedEntries.Count) return;
-                var indexes = selected.Select(e => ordered.IndexOf(e)).OrderBy(i => i).ToList();
-                var first = indexes.First();
-                var last = indexes.Last();
-                if ((direction < 0 && first == 0) || (direction > 0 && last == ordered.Count - 1)) return;
-                var manualOrderSlots = ordered.Select(e => e.ManualOrder).OrderBy(value => value).ToList();
-                foreach (var entry in selected)
+                var ordered = band;
+                if (visibleOrder.Count == 0)
                 {
-                    ordered.Remove(entry);
-                }
-
-                if (direction < 0)
-                {
-                    ordered.InsertRange(Math.Max(0, first - 1), selected);
+                    if (descending) ordered.Reverse();
                 }
                 else
                 {
-                    ordered.InsertRange(Math.Min(ordered.Count, last + 1 - selected.Count + 1), selected);
+                    var entriesById = band.Where(entry => !string.IsNullOrEmpty(entry.Id))
+                        .GroupBy(entry => entry.Id).ToDictionary(group => group.Key, group => group.First());
+                    ordered = new List<ClipEntry>(visibleOrder.Count);
+                    foreach (var id in visibleOrder)
+                    {
+                        ClipEntry entry;
+                        if (entriesById.TryGetValue(id, out entry)) ordered.Add(entry);
+                    }
                 }
+                var selected = ordered.Where(e => selectedIds.Contains(e.Id)).ToList();
+                if (selected.Count != selectedEntries.Count) return null;
+                var manualOrderSlots = ordered.Select(e => e.ManualOrder).OrderBy(value => value).ToList();
+                if (descending) manualOrderSlots.Reverse();
+                var moved = false;
+                foreach (var direction in directions)
+                {
+                    if (direction == 0) continue;
+                    var first = ordered.IndexOf(selected[0]);
+                    var last = ordered.IndexOf(selected[selected.Count - 1]);
+                    if (direction < 0 ? first == 0 : last == ordered.Count - 1) continue;
+                    ordered.RemoveAll(entry => selectedIds.Contains(entry.Id));
+                    var destination = direction < 0 ? first - 1 : Math.Min(ordered.Count, last - selected.Count + 2);
+                    ordered.InsertRange(destination, selected);
+                    moved = true;
+                }
+                if (!moved) return null;
 
                 var now = TimeUtil.NowUnixMs();
+                var changed = false;
                 for (var i = 0; i < ordered.Count; i++)
                 {
                     var nextOrder = manualOrderSlots[i];
@@ -1014,10 +1104,15 @@ namespace Clipman
                     {
                         ordered[i].ManualOrder = nextOrder;
                         ordered[i].ModifiedUnixMs = now;
+                        changed = true;
                     }
                 }
-                SaveLocked();
-                OnChanged();
+                if (changed)
+                {
+                    SaveLocked();
+                    OnChanged();
+                }
+                return ordered.Select(entry => entry.Id).ToList();
             }
         }
 
@@ -1709,10 +1804,11 @@ namespace Clipman
             if (target.Entries == null) target.Entries = new List<ClipEntry>();
             var changed = false;
             changed = MergeDeletedEntries(target, source) || changed;
-            ApplyDeletedEntries(target);
+            var deletions = new DeletionIndex(target.DeletedEntries);
+            target.Entries.RemoveAll(deletions.Contains);
             foreach (var entry in source.Entries.Where(e => e != null && !string.IsNullOrEmpty(e.Text)))
             {
-                if (IsDeleted(target, entry)) continue;
+                if (deletions.Contains(entry)) continue;
                 var existing = target.Entries.FirstOrDefault(e =>
                     !string.IsNullOrEmpty(e.Id) &&
                     string.Equals(e.Id, entry.Id, StringComparison.Ordinal));
@@ -1729,7 +1825,7 @@ namespace Clipman
 
                 changed = MergeEntryMetadata(existing, entry) || changed;
             }
-            ApplyDeletedEntries(target);
+            target.Entries.RemoveAll(deletions.Contains);
             var markerCount = target.DeletedEntries == null ? 0 : target.DeletedEntries.Count;
             NormalizeDeletedEntries(target);
             if (target.DeletedEntries != null && target.DeletedEntries.Count != markerCount) changed = true;
@@ -1906,9 +2002,10 @@ namespace Clipman
             }
 
             var targetEntries = target.Entries ?? new List<ClipEntry>();
+            var deletions = new DeletionIndex(target.DeletedEntries);
             foreach (var entry in source.Entries.Where(e => e != null && !string.IsNullOrEmpty(e.Text)))
             {
-                if (IsDeleted(target, entry)) continue;
+                if (deletions.Contains(entry)) continue;
                 var targetEntry = targetEntries.FirstOrDefault(e =>
                     !string.IsNullOrEmpty(e.Id) && string.Equals(e.Id, entry.Id, StringComparison.Ordinal));
                 if (targetEntry == null && !targetEntries.Any(e =>
@@ -2076,6 +2173,27 @@ namespace Clipman
             NormalizeManualOrderLocked();
         }
 
+        private void AddDeletionMarkersLocked(IEnumerable<ClipEntry> entries)
+        {
+            var markers = new Dictionary<string, DeletedClipEntry>(StringComparer.Ordinal);
+            var deletedAt = TimeUtil.NowUnixMs();
+            var device = CurrentMachineName();
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Id)) continue;
+                markers[entry.Id] = new DeletedClipEntry
+                {
+                    Id = entry.Id,
+                    TextHash = ComputeTextHash(entry.Text),
+                    DeletedUnixMs = deletedAt,
+                    SourceMachine = device
+                };
+            }
+            if (database.DeletedEntries == null) database.DeletedEntries = new List<DeletedClipEntry>();
+            database.DeletedEntries.RemoveAll(marker => marker != null && marker.Id != null && markers.ContainsKey(marker.Id));
+            database.DeletedEntries.AddRange(markers.Values);
+        }
+
         private void AddDeletedEntryLocked(string id, string text)
         {
             if (string.IsNullOrWhiteSpace(id)) return;
@@ -2139,33 +2257,41 @@ namespace Clipman
         private static void ApplyDeletedEntries(ClipDatabase target)
         {
             if (target == null || target.Entries == null || target.DeletedEntries == null || target.DeletedEntries.Count == 0) return;
-            target.Entries.RemoveAll(e => IsDeleted(target, e));
+            target.Entries.RemoveAll(new DeletionIndex(target.DeletedEntries).Contains);
         }
 
-        private static bool IsDeleted(ClipDatabase target, string id)
+        private sealed class DeletionIndex
         {
-            return target != null &&
-                   !string.IsNullOrWhiteSpace(id) &&
-                   target.DeletedEntries != null &&
-                   target.DeletedEntries.Any(d => string.Equals(d.Id, id, StringComparison.Ordinal));
-        }
+            private readonly Dictionary<string, long> byId = new Dictionary<string, long>(StringComparer.Ordinal);
+            private readonly Dictionary<string, long> byTextHash = new Dictionary<string, long>(StringComparer.Ordinal);
 
-        private static bool IsDeleted(ClipDatabase target, ClipEntry entry)
-        {
-            if (entry == null) return false;
-            var entryChangedUnixMs = Math.Max(Math.Max(entry.CreatedUnixMs, entry.LastUsedUnixMs), entry.ModifiedUnixMs);
-            if (target != null && target.DeletedEntries != null && target.DeletedEntries.Any(d =>
-                string.Equals(d.Id, entry.Id, StringComparison.Ordinal) &&
-                (!string.IsNullOrWhiteSpace(d.TextHash) || d.DeletedUnixMs <= 0 || entryChangedUnixMs <= d.DeletedUnixMs)))
+            public DeletionIndex(List<DeletedClipEntry> markers)
             {
-                return true;
+                if (markers == null) return;
+                foreach (var marker in markers)
+                {
+                    var hasTextHash = !string.IsNullOrWhiteSpace(marker.TextHash);
+                    var cutoff = marker.DeletedUnixMs <= 0 ? long.MaxValue : marker.DeletedUnixMs;
+                    RememberLatest(byId, marker.Id, hasTextHash ? long.MaxValue : cutoff);
+                    if (hasTextHash) RememberLatest(byTextHash, marker.TextHash, cutoff);
+                }
             }
-            if (target == null || target.DeletedEntries == null || string.IsNullOrEmpty(entry.Text)) return false;
-            var textHash = ComputeTextHash(entry.Text);
-            return target.DeletedEntries.Any(d =>
-                !string.IsNullOrWhiteSpace(d.TextHash) &&
-                string.Equals(d.TextHash, textHash, StringComparison.Ordinal) &&
-                (d.DeletedUnixMs <= 0 || entryChangedUnixMs <= d.DeletedUnixMs));
+
+            private static void RememberLatest(Dictionary<string, long> index, string key, long cutoff)
+            {
+                long previous;
+                if (!index.TryGetValue(key, out previous) || cutoff > previous) index[key] = cutoff;
+            }
+
+            public bool Contains(ClipEntry entry)
+            {
+                if (entry == null) return false;
+                var changedAt = Math.Max(Math.Max(entry.CreatedUnixMs, entry.LastUsedUnixMs), entry.ModifiedUnixMs);
+                long cutoff;
+                if (entry.Id != null && byId.TryGetValue(entry.Id, out cutoff) && changedAt <= cutoff) return true;
+                return byTextHash.Count > 0 && !string.IsNullOrEmpty(entry.Text) &&
+                       byTextHash.TryGetValue(ComputeTextHash(entry.Text), out cutoff) && changedAt <= cutoff;
+            }
         }
 
         private static bool MergeDeletedEntries(ClipDatabase target, ClipDatabase source)
@@ -4049,13 +4175,21 @@ namespace Clipman
 
         public void Dispose()
         {
-            if (watcher != null) watcher.Dispose();
-            if (reloadTimer != null) reloadTimer.Dispose();
+            lock (queuedUsesLock) acceptingQueuedUses = false;
             lock (sync)
             {
                 serverPollGeneration++;
                 if (serverPollTimer != null) serverPollTimer.Dispose();
                 serverPollTimer = null;
+                try
+                {
+                    SaveQueuedUsesLocked();
+                }
+                finally
+                {
+                    if (watcher != null) watcher.Dispose();
+                    if (reloadTimer != null) reloadTimer.Dispose();
+                }
             }
         }
 

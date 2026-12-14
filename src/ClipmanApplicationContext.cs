@@ -64,6 +64,7 @@ namespace Clipman
         private FileClipboardEventStore fileEventStore;
         private SecretStore secretStore;
         private HistoryForm historyForm;
+        private int quickPasteRequest;
         private PreferencesForm preferencesForm;
         private SecretsForm secretsForm;
         private bool showHotkeyRegistered;
@@ -453,6 +454,11 @@ namespace Clipman
             var linksHistoryVisibilityChanged = settings.LinksHistoryEnabled != updated.LinksHistoryEnabled;
             var richTextHistoryVisibilityChanged = settings.RichTextHistoryEnabled != updated.RichTextHistoryEnabled;
             var oldSettingsDirectory = settingsStore.SettingsDirectory;
+            if (databaseChanged || encryptionChanged)
+            {
+                if (historyForm != null) historyForm.WaitForPendingHistoryChange();
+                store.FlushLastUsedSaves();
+            }
             settingsStore.Save(updated);
             databasePassword = nextDatabasePassword;
             settings.ShowHistoryHotkey = updated.ShowHistoryHotkey;
@@ -656,7 +662,7 @@ namespace Clipman
         {
             if (entry == null) return;
             SetClipboardIgnoringNotification(() => SetEntryClipboard(entry));
-            store.MarkUsed(entry.Id);
+            store.QueueLastUsedSave(new[] { entry.Id });
             sounds.Copy(settings.SoundsEnabled);
         }
 
@@ -740,7 +746,7 @@ namespace Clipman
                 TextDataFormat.UnicodeText);
             data.SetData(ClipmanClipboardData.EntriesFormat, ClipmanClipboardData.SerializeEntries(entries));
             SetClipboardIgnoringNotification(() => Clipboard.SetDataObject(data, true));
-            store.MarkUsedMany(entries.Select(entry => entry.Id));
+            store.QueueLastUsedSave(entries.Select(entry => entry.Id));
             sounds.Copy(settings.SoundsEnabled);
         }
 
@@ -749,7 +755,7 @@ namespace Clipman
             try
             {
                 SetClipboardIgnoringNotification(() => Clipboard.SetText(text ?? string.Empty, TextDataFormat.UnicodeText));
-                store.MarkUsedMany((entries ?? new List<ClipEntry>()).Where(entry => entry != null).Select(entry => entry.Id));
+                store.QueueLastUsedSave((entries ?? new List<ClipEntry>()).Where(entry => entry != null).Select(entry => entry.Id));
                 sounds.Copy(settings.SoundsEnabled);
                 return true;
             }
@@ -1496,6 +1502,7 @@ namespace Clipman
 
         private void RegisterHotkeys()
         {
+            Interlocked.Increment(ref quickPasteRequest);
             NativeMethods.UnregisterHotKey(messageWindow.Handle, ShowHotkeyId);
             NativeMethods.UnregisterHotKey(messageWindow.Handle, ToggleHotkeyId);
             NativeMethods.UnregisterHotKey(messageWindow.Handle, SaveCurrentClipboardHotkeyId);
@@ -1949,13 +1956,46 @@ namespace Clipman
             }
             if (historyForm != null && !historyForm.IsDisposed)
             {
-                historyForm.BeginInvoke(new Action(() => historyForm.Reload()));
+                historyForm.QueueStoreReload();
             }
         }
 
         private void QuickPasteEntry(string entryId)
         {
-            var entry = store.GetEntryById(entryId);
+            var request = Interlocked.Increment(ref quickPasteRequest);
+            ClipEntry entry;
+            if (store.TryGetEntryById(entryId, out entry))
+            {
+                QuickPasteResolvedEntry(entry);
+                return;
+            }
+
+            var destination = NativeMethods.GetForegroundWindow();
+            var clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (request != Volatile.Read(ref quickPasteRequest)) return;
+                try
+                {
+                    var loaded = store.GetEntryById(entryId);
+                    BeginInvokeIfReady(() =>
+                    {
+                        // A lookup delayed by storage must not paste into a different window
+                        // or overwrite something the user has copied in the meantime.
+                        if (request == quickPasteRequest && destination == NativeMethods.GetForegroundWindow() &&
+                            clipboardSequence == NativeMethods.GetClipboardSequenceNumber())
+                            QuickPasteResolvedEntry(loaded);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Program.WriteRuntimeLog("Clipman could not look up the selected Quick Paste entry.", ex);
+                }
+            });
+        }
+
+        private void QuickPasteResolvedEntry(ClipEntry entry)
+        {
             if (entry == null || string.IsNullOrEmpty(entry.Text))
             {
                 sounds.Skip(settings.SoundsEnabled);
@@ -1964,11 +2004,11 @@ namespace Clipman
 
             try
             {
-                var mode = QuickPasteModeForEntry(entryId);
+                var mode = QuickPasteModeForEntry(entry.Id);
                 if (mode == QuickPasteModes.CopyOnly)
                 {
                     SetClipboardIgnoringNotification(() => SetEntryClipboard(entry));
-                    store.MarkUsed(entry.Id);
+                    store.QueueLastUsedSave(new[] { entry.Id });
                     sounds.Copy(settings.SoundsEnabled);
                     return;
                 }
@@ -1987,7 +2027,6 @@ namespace Clipman
                 }
 
                 SetClipboardIgnoringNotification(() => SetEntryClipboard(entry));
-                store.MarkUsed(entry.Id);
                 sounds.Copy(settings.SoundsEnabled);
                 if (mode == QuickPasteModes.PasteKeep)
                 {
@@ -1997,6 +2036,7 @@ namespace Clipman
                 {
                     BeginPasteThenRestore(previousClipboard);
                 }
+                store.QueueLastUsedSave(new[] { entry.Id });
             }
             catch
             {
@@ -2014,6 +2054,7 @@ namespace Clipman
 
         private void QuickPasteSecret(SecretEntry secret)
         {
+            Interlocked.Increment(ref quickPasteRequest);
             if (secret == null || string.IsNullOrEmpty(secret.Value))
             {
                 sounds.Skip(settings.SoundsEnabled);
@@ -2548,6 +2589,7 @@ namespace Clipman
         {
             if (disposing)
             {
+                if (historyForm != null) historyForm.WaitForPendingHistoryChange();
                 if (closeEvent != null) closeEvent.Dispose();
                 if (showEvent != null) showEvent.Dispose();
                 if (recoverEvent != null) recoverEvent.Dispose();
@@ -2729,6 +2771,7 @@ namespace Clipman
 
         private void ReopenFileHistoryStore()
         {
+            if (historyForm != null) historyForm.WaitForPendingHistoryChange();
             try
             {
                 if (fileEventStore != null)
