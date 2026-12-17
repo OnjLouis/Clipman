@@ -275,10 +275,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 			scheduleEmptyActivationDismissal()
 			return false
 		}
-		sender.unhide(nil)
-		if window.isMiniaturized { window.deminiaturize(nil) }
-		window.makeKeyAndOrderFront(nil)
-		sender.activate(ignoringOtherApps: true)
+		presentManagedWindow(window) {
+			if window.isMiniaturized { window.deminiaturize(nil) }
+			window.makeKeyAndOrderFront(nil)
+		}
 		return false
 	}
 
@@ -304,6 +304,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 
 	private func presentManagedWindow(_ window: NSWindow?, _ present: () -> Void) {
 		if let window { openManagedWindowIDs.insert(ObjectIdentifier(window)) }
+		emptyActivationPending = false
 		NSApp.unhide(nil)
 		if NSApp.activationPolicy() != .regular {
 			guard NSApp.setActivationPolicy(.regular) else {
@@ -316,6 +317,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 		present()
 		_ = NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
 		refreshNativeMenus()
+		DispatchQueue.main.async { [weak self] in
+			guard let self, !self.openManagedWindowIDs.isEmpty,
+				NSApp.isActive, NSApp.activationPolicy() == .regular,
+				!NSRunningApplication.current.ownsMenuBar else { return }
+			// AppKit can finish the accessory-to-regular transition after the window appears.
+			self.buildMainMenu()
+		}
 	}
 
 	private func updateActivationPolicyForWindows() {
@@ -540,7 +548,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
 		presentManagedWindow(historyWindow.window) {
 			historyWindow.showWindow(nil)
-			historyWindow.focusHistoryWindow(nil)
 		}
     }
 

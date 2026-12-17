@@ -1137,16 +1137,16 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         }
     }
 
-    func focusHistoryWindow(_ sender: Any?) {
+    private func focusHistoryWindow(_ sender: Any?) {
         guard let window else { return }
-        window.orderFrontRegardless()
+        let previousFrontmostApplication = NSWorkspace.shared.frontmostApplication
         window.makeKeyAndOrderFront(sender)
         NSApp.activate(ignoringOtherApps: true)
         focusHistoryTable()
-        beginDelayedFocusAttempts()
+        beginDelayedFocusAttempts(previousFrontmostApplication: previousFrontmostApplication)
     }
 
-    private func beginDelayedFocusAttempts() {
+    private func beginDelayedFocusAttempts(previousFrontmostApplication: NSRunningApplication?) {
         for delay in [0.08, 0.25, 0.6] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self,
@@ -1154,12 +1154,16 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
                       window.isVisible,
                       NSApp.modalWindow == nil,
                       window.attachedSheet == nil,
-                      NSApp.keyWindow == nil || NSApp.keyWindow === window,
-                      !(NSApp.isActive && window.isKeyWindow)
+                      NSApp.keyWindow == nil || NSApp.keyWindow === window
                 else { return }
-                // A retry must not refocus or announce History behind an editor.
-                NSApp.activate(ignoringOtherApps: true)
-                window.orderFrontRegardless()
+
+                if !NSApp.isActive {
+                    guard let previousFrontmostApplication,
+                          previousFrontmostApplication != NSRunningApplication.current,
+                          NSWorkspace.shared.frontmostApplication == previousFrontmostApplication else { return }
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                if window.isKeyWindow { return }
                 window.makeKeyAndOrderFront(nil)
                 self.focusHistoryTable()
             }

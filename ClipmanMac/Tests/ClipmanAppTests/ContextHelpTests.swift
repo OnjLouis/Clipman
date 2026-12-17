@@ -88,7 +88,7 @@ final class ContextHelpTests: XCTestCase {
         _ = NSApplication.shared
         let controller = HistoryWindowController()
         let modal = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 150), styleMask: [.titled], backing: .buffered, defer: false)
-        controller.focusHistoryWindow(nil)
+        controller.showWindow(nil)
         let previousControl = NSButton(title: "Previous focus", target: nil, action: nil)
         controller.window!.contentView!.addSubview(previousControl)
         XCTAssertTrue(controller.window!.makeFirstResponder(previousControl))
