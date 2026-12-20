@@ -3,6 +3,25 @@ import XCTest
 @testable import Clipman
 
 final class LinkDisplayTests: XCTestCase {
+    func testRemovingTrackingPreservesLinkDestinationAndOtherText() {
+        let article = "https://www.bbc.co.uk/news/articles/c6j4rr48158do"
+        let tracking = "?at_ptr_name=facebook_page&at_format=link&at_link_origin=BBC_Nottingham"
+            + "&at_campaign_type=owned&at_bbc_team=editorial&at_link_id=fixture&at_link_type=web_link"
+            + "&at_campaign=Social_Flow&at_medium=social&app-referrer=deep-link"
+        XCTAssertEqual(LinkExtractor.removingTracking(from: article + tracking), article)
+        XCTAssertEqual(
+            LinkExtractor.removingTracking(from: article + tracking + "&page=2#details"),
+            article + "?page=2#details"
+        )
+        XCTAssertEqual(
+            LinkExtractor.removingTracking(from: " https://www.youtube.com/watch?utm_source=share&v=abc#chapter link "),
+            " https://www.youtube.com/watch?v=abc#chapter link "
+        )
+        let other = "https://bbc.co.uk.example.com/?at_format=link&app-referrer=deep-link"
+        XCTAssertEqual(LinkExtractor.removingTracking(from: other), other)
+        XCTAssertEqual(LinkExtractor.removingTracking(from: "See " + article + tracking), "See " + article + tracking)
+    }
+
     func testGeneratedLabelUsesLastMeaningfulDecodedSegmentWithoutDuplicatingHost() throws {
         let url = try XCTUnwrap(URL(string: "https://www.example.com/guides/using%20clipman-now?tokenless=yes"))
         let info = LinkDisplay.info(for: url)

@@ -8,6 +8,16 @@ import java.util.Locale
 
 object LinkPresentation {
     private const val maxDestinationCharacters = 96
+    private val trackingParameters = setOf(
+        "fbclid", "gclid", "dclid", "msclkid", "gbraid", "wbraid", "igshid",
+        "mc_cid", "mc_eid", "mkt_tok", "vero_id", "_hsenc", "_hsmi", "yclid",
+        "twclid", "li_fat_id", "sc_cid", "oly_anon_id", "oly_enc_id",
+        "rb_clickid", "spm", "ref", "ref_src"
+    )
+    private val bbcTrackingParameters = setOf(
+        "at_ptr_name", "at_format", "at_link_origin", "at_campaign_type", "at_bbc_team",
+        "at_link_id", "at_link_type", "at_campaign", "at_medium", "app-referrer"
+    )
 
     private val genericSegments = setOf(
         "a", "article", "articles", "default", "en", "gb", "go", "home", "html", "index",
@@ -85,6 +95,34 @@ object LinkPresentation {
 
     fun isFetchableHttpUrl(value: String): Boolean {
         return runCatching { WebsiteTitlePolicy.validate(value) }.isSuccess
+    }
+
+    fun isStandaloneWebLink(value: String): Boolean =
+        standaloneUrlText(value)?.let(::parseDisplayUri)?.scheme?.let {
+            it.equals("http", ignoreCase = true) || it.equals("https", ignoreCase = true)
+        } == true
+
+    fun removingTracking(value: String): String {
+        val link = standaloneUrlText(value) ?: return value
+        val uri = parseDisplayUri(link) ?: return value
+        if (!uri.scheme.equals("http", ignoreCase = true) && !uri.scheme.equals("https", ignoreCase = true)) {
+            return value
+        }
+        val query = uri.rawQuery ?: return value
+        val host = uri.host.lowercase(Locale.ROOT)
+        val isBbc = host == "bbc.co.uk" || host.endsWith(".bbc.co.uk") ||
+            host == "bbc.com" || host.endsWith(".bbc.com")
+        val parts = query.split('&')
+        val kept = parts.filterNot { part ->
+            val name = URLDecoder.decode(part.substringBefore('='), StandardCharsets.UTF_8.name())
+                .trim().lowercase(Locale.ROOT)
+            name.startsWith("utm_") || name.startsWith("hsa_") || name in trackingParameters ||
+                (isBbc && name in bbcTrackingParameters)
+        }
+        if (kept.size == parts.size) return value
+        val remainingQuery = kept.joinToString("&")
+        val start = value.indexOf(link) + link.indexOf('?')
+        return value.replaceRange(start, start + 1 + query.length, if (remainingQuery.isEmpty()) "" else "?$remainingQuery")
     }
 
     fun disclosureHost(value: String): String? {

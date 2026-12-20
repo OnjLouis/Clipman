@@ -108,6 +108,10 @@ TRACKING_PARAMETERS = {
     "mkt_tok", "vero_id", "_hsenc", "_hsmi", "yclid", "twclid", "li_fat_id", "sc_cid",
     "oly_anon_id", "oly_enc_id", "rb_clickid", "spm", "ref", "ref_src",
 }
+BBC_TRACKING_PARAMETERS = {
+    "at_ptr_name", "at_format", "at_link_origin", "at_campaign_type", "at_bbc_team",
+    "at_link_id", "at_link_type", "at_campaign", "at_medium", "app-referrer",
+}
 TEMPLATE_PRESETS = [
     ("Date, year/month/day", "{{year_full}}/{{month_num_padded}}/{{day_of_month_padded}}"),
     ("Date, day short-month year", "{{day_of_month_padded}} {{month_name_short}} {{year_full}}"),
@@ -1012,11 +1016,15 @@ def clean_tracking_url(value, sharing=False):
     if parsed.scheme.casefold() not in ("http", "https") or not parsed.query:
         return value
     host = (parsed.hostname or "").casefold()
+    is_bbc = host in ("bbc.co.uk", "bbc.com") or host.endswith((".bbc.co.uk", ".bbc.com"))
     kept = []
     changed = False
     for part in parsed.query.split("&"):
         name = urllib.parse.unquote(part.split("=", 1)[0]).strip().casefold()
-        remove = name.startswith(("utm_", "hsa_")) or name in TRACKING_PARAMETERS
+        remove = (
+            name.startswith(("utm_", "hsa_")) or name in TRACKING_PARAMETERS
+            or (is_bbc and name in BBC_TRACKING_PARAMETERS)
+        )
         if sharing and (name == "si" or ((host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")) and name in {"t", "time_continue", "start", "pp", "feature"})):
             remove = True
         if remove:

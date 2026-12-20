@@ -10,6 +10,10 @@ enum URLTrackingCleaner {
         "twclid", "li_fat_id", "sc_cid", "oly_anon_id", "oly_enc_id",
         "rb_clickid", "spm", "ref", "ref_src"
     ]
+    private static let bbcTrackingParameters: Set<String> = [
+        "at_ptr_name", "at_format", "at_link_origin", "at_campaign_type", "at_bbc_team",
+        "at_link_id", "at_link_type", "at_campaign", "at_medium", "app-referrer"
+    ]
 
     static func cleanText(_ text: String) -> String {
         clean(text, cleanShareState: false)
@@ -68,12 +72,14 @@ enum URLTrackingCleaner {
               !query.isEmpty
         else { return url }
 
-        let host = components.host ?? ""
+        let host = components.host?.lowercased() ?? ""
+        let isBBC = host == "bbc.co.uk" || host.hasSuffix(".bbc.co.uk")
+            || host == "bbc.com" || host.hasSuffix(".bbc.com")
         var changed = false
         let kept = query.split(separator: "&", omittingEmptySubsequences: true).compactMap { part -> String? in
             let value = String(part)
             let name = value.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? value
-            if shouldRemoveParameter(name) || (cleanShareState && shouldRemoveShareParameter(name, host: host)) {
+            if shouldRemoveParameter(name, isBBC: isBBC) || (cleanShareState && shouldRemoveShareParameter(name, host: host)) {
                 changed = true
                 return nil
             }
@@ -86,10 +92,10 @@ enum URLTrackingCleaner {
         return htmlAttribute ? encodeHTMLAmpersands(cleaned) : cleaned
     }
 
-    private static func shouldRemoveParameter(_ name: String) -> Bool {
+    private static func shouldRemoveParameter(_ name: String, isBBC: Bool) -> Bool {
         let decoded = decodeParameterName(name)
         if decoded.hasPrefix("utm_") || decoded.hasPrefix("hsa_") { return true }
-        return trackingParameters.contains(decoded)
+        return trackingParameters.contains(decoded) || (isBBC && bbcTrackingParameters.contains(decoded))
     }
 
     private static func shouldRemoveShareParameter(_ name: String, host: String) -> Bool {

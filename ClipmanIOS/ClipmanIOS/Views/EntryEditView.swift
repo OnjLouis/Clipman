@@ -8,6 +8,7 @@ struct EntryEditView: View {
     @FocusState private var focusedField: Field?
     @AccessibilityFocusState(for: .voiceOver) private var accessibilityFocusedField: Field?
     @State private var requestedInitialFocus = false
+    @State private var trackingStatus: String?
     private let isNew: Bool
 
     private var hasEmbeddedImage: Bool {
@@ -56,6 +57,23 @@ struct EntryEditView: View {
                 } else {
                     Section("Clipboard text") {
                         clipboardTextEditor
+                        if !isNew, LinkExtractor.exactHTTPURL(in: draft) != nil {
+                            Button("Remove Tracking") {
+                                let cleaned = LinkExtractor.removingTracking(from: draft.Text)
+                                let message = cleaned == draft.Text ? "No tracking parameters found." : "Tracking removed. Save to keep the change."
+                                if cleaned != draft.Text {
+                                    draftBinding(\.Text).wrappedValue = cleaned
+                                }
+                                trackingStatus = message
+                                UIAccessibility.post(notification: .announcement, argument: message)
+                            }
+                            if let trackingStatus {
+                                Text(trackingStatus)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     }
                 }
             }
@@ -118,6 +136,7 @@ struct EntryEditView: View {
             get: { draft[keyPath: keyPath] },
             set: { value in
                 draft[keyPath: keyPath] = value
+                if keyPath == \ClipEntry.Text { trackingStatus = nil }
                 if isNew {
                     app.updateQuickClipDraft(draft)
                 } else {

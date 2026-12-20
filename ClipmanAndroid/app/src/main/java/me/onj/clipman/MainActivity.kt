@@ -3172,6 +3172,8 @@ private fun EntryPropertiesDialog(
     var text by remember(entry.Id) { mutableStateOf(entry.Text) }
     var pinned by remember(entry.Id) { mutableStateOf(entry.Pinned) }
     var isTemplate by remember(entry.Id) { mutableStateOf(entry.IsTemplate) }
+    var trackingStatus by remember(entry.Id) { mutableStateOf<String?>(null) }
+    val canCleanTracking = !isNew && !hasEmbeddedImage && LinkPresentation.isStandaloneWebLink(text)
     val textFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(isNew) {
@@ -3196,7 +3198,10 @@ private fun EntryPropertiesDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isNew) "Quick Clip" else "Clipboard Entry Properties") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = if (canCleanTracking) Modifier.verticalScroll(rememberScrollState()) else Modifier,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -3229,7 +3234,10 @@ private fun EntryPropertiesDialog(
                 )
                 OutlinedTextField(
                     value = text,
-                    onValueChange = { text = it },
+                    onValueChange = {
+                        text = it
+                        trackingStatus = null
+                    },
                     label = { Text(if (hasEmbeddedImage) "Image content" else "Clipboard text") },
                     readOnly = hasEmbeddedImage,
                     supportingText = if (hasEmbeddedImage) {
@@ -3248,6 +3256,20 @@ private fun EntryPropertiesDialog(
                             }
                         }
                 )
+                if (canCleanTracking) {
+                    TextButton(onClick = {
+                        val cleaned = LinkPresentation.removingTracking(text)
+                        trackingStatus = if (cleaned == text) {
+                            "No tracking parameters found."
+                        } else {
+                            text = cleaned
+                            "Tracking removed. Save to keep the change."
+                        }
+                    }) { Text("Remove Tracking") }
+                    trackingStatus?.let { message ->
+                        Text(message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                }
             }
         },
         confirmButton = {

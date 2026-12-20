@@ -2,6 +2,16 @@ import Foundation
 
 enum LinkExtractor {
     private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let trackingParameters: Set<String> = [
+        "fbclid", "gclid", "dclid", "msclkid", "gbraid", "wbraid", "igshid",
+        "mc_cid", "mc_eid", "mkt_tok", "vero_id", "_hsenc", "_hsmi", "yclid",
+        "twclid", "li_fat_id", "sc_cid", "oly_anon_id", "oly_enc_id",
+        "rb_clickid", "spm", "ref", "ref_src"
+    ]
+    private static let bbcTrackingParameters: Set<String> = [
+        "at_ptr_name", "at_format", "at_link_origin", "at_campaign_type", "at_bbc_team",
+        "at_link_id", "at_link_type", "at_campaign", "at_medium", "app-referrer"
+    ]
 
     struct LinkItem: Identifiable, Equatable {
         let id: String
@@ -62,7 +72,39 @@ enum LinkExtractor {
         links(in: entry.Text).isEmpty == false
     }
 
+    static func removingTracking(from text: String) -> String {
+        guard let link = standaloneURLText(in: text),
+              let range = text.range(of: link),
+              var components = URLComponents(string: link),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(), !host.isEmpty,
+              let query = components.percentEncodedQuery, !query.isEmpty else { return text }
+        let isBBC = host == "bbc.co.uk" || host.hasSuffix(".bbc.co.uk")
+            || host == "bbc.com" || host.hasSuffix(".bbc.com")
+        let parts = query.split(separator: "&", omittingEmptySubsequences: false)
+        let kept = parts.filter { part in
+            let key = String(part.prefix(while: { $0 != "=" }))
+            let name = (key.removingPercentEncoding ?? key).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !name.hasPrefix("utm_") && !name.hasPrefix("hsa_") && !trackingParameters.contains(name)
+                && !(isBBC && bbcTrackingParameters.contains(name))
+        }
+        guard kept.count != parts.count else { return text }
+        let cleanedQuery = kept.joined(separator: "&")
+        components.percentEncodedQuery = cleanedQuery.isEmpty ? nil : cleanedQuery
+        guard let cleaned = components.string else { return text }
+        return text.replacingCharacters(in: range, with: cleaned)
+    }
+
     private static func pureHTTPURL(in text: String) -> URL? {
+        guard let candidate = standaloneURLText(in: text),
+              let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "clipman",
+              components.host?.isEmpty == false else { return nil }
+        return components.url
+    }
+
+    private static func standaloneURLText(in text: String) -> String? {
         // A pure link cannot legitimately exceed the URL limit by more than
         // modest surrounding whitespace. Reject oversized clipboard text
         // before trimming it, which would otherwise copy the entire string.
@@ -83,14 +125,10 @@ enum LinkExtractor {
             candidate = trimmed
         }
         guard !candidate.contains(where: \.isWhitespace),
-              LinkPresentationSafety.isWithinURLLimit(candidate),
-              let components = URLComponents(string: candidate),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" || scheme == "clipman",
-              components.host?.isEmpty == false else {
+              LinkPresentationSafety.isWithinURLLimit(candidate) else {
             return nil
         }
-        return components.url
+        return candidate
     }
 
     private static func looksLikeSingleURLCandidate(_ value: String) -> Bool {

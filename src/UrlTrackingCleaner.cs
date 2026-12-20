@@ -41,6 +41,11 @@ namespace Clipman
             "ref",
             "ref_src"
         };
+        private static readonly HashSet<string> BbcTrackingParameters = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "at_ptr_name", "at_format", "at_link_origin", "at_campaign_type", "at_bbc_team",
+            "at_link_id", "at_link_type", "at_campaign", "at_medium", "app-referrer"
+        };
 
         public static string CleanText(string text)
         {
@@ -100,11 +105,12 @@ namespace Clipman
             var parts = query.TrimStart('?').Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries);
             var kept = new List<string>();
             var changed = false;
+            var isBbc = IsBbcHost(uri.Host);
             foreach (var part in parts)
             {
                 var equals = part.IndexOf('=');
                 var name = equals >= 0 ? part.Substring(0, equals) : part;
-                if (ShouldRemoveParameter(name) || (cleanShareState && ShouldRemoveShareParameter(uri, name)))
+                if (ShouldRemoveParameter(name, isBbc) || (cleanShareState && ShouldRemoveShareParameter(uri, name)))
                 {
                     changed = true;
                     continue;
@@ -122,13 +128,21 @@ namespace Clipman
             return htmlAttribute ? EncodeHtmlAmpersands(result) : result;
         }
 
-        private static bool ShouldRemoveParameter(string name)
+        private static bool ShouldRemoveParameter(string name, bool isBbc)
         {
             if (string.IsNullOrWhiteSpace(name)) return false;
             var decoded = Uri.UnescapeDataString(name).Trim();
             if (decoded.StartsWith("utm_", StringComparison.OrdinalIgnoreCase)) return true;
             if (decoded.StartsWith("hsa_", StringComparison.OrdinalIgnoreCase)) return true;
-            return TrackingParameters.Contains(decoded);
+            return TrackingParameters.Contains(decoded) || (isBbc && BbcTrackingParameters.Contains(decoded));
+        }
+
+        private static bool IsBbcHost(string host)
+        {
+            return host.Equals("bbc.co.uk", StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith(".bbc.co.uk", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("bbc.com", StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith(".bbc.com", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool ShouldRemoveShareParameter(Uri uri, string name)

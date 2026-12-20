@@ -14,6 +14,7 @@ namespace Clipman
     {
         private const long MaximumLogBytes = 1024L * 1024L;
         private const int RetainedLogGenerations = 3;
+        private const string SharedUpdateWaitedBuildOption = "--shared-update-waited-build";
         private static readonly object LogWriteLock = new object();
 
         public const string MutexName = "Local\\ClipmanPortableSingleInstance";
@@ -155,7 +156,11 @@ namespace Clipman
                 InstanceStateStore.PublishCurrent(appDirectory);
                 try
                 {
-                    RunApplication();
+                    string waitedBuild;
+                    long lastWaitedSharedBuild;
+                    TryGetOptionValue(args, SharedUpdateWaitedBuildOption, out waitedBuild);
+                    long.TryParse(waitedBuild, out lastWaitedSharedBuild);
+                    RunApplication(lastWaitedSharedBuild);
                 }
                 finally
                 {
@@ -262,7 +267,7 @@ namespace Clipman
             }
         }
 
-        private static void RunApplication()
+        private static void RunApplication(long lastWaitedSharedBuild)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -279,7 +284,7 @@ namespace Clipman
             try
             {
                 using (var contextHelp = new ContextHelp())
-                using (var app = new ClipmanApplicationContext())
+                using (var app = new ClipmanApplicationContext(lastWaitedSharedBuild))
                 {
                     Application.Run(app);
                 }
@@ -657,25 +662,30 @@ namespace Clipman
                 }
             }
 
+            var restart = new ProcessStartInfo
+            {
+                FileName = exePath,
+                WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Path.GetDirectoryName(exePath),
+                UseShellExecute = true
+            };
+            var lastWaitedSharedBuild = currentBuild;
             var start = Environment.TickCount;
-            while (unchecked(Environment.TickCount - start) < timeoutMs)
+            while (true)
             {
                 try
                 {
-                    if (File.Exists(exePath) && File.Exists(statePath))
+                    if (File.Exists(statePath))
                     {
                         var state = JsonUtil.Load<SharedUpdateState>(statePath);
-                        if (state != null &&
-                            state.BuildStampUtcMs > currentBuild &&
-                            string.Equals(HashFileForRestart(exePath), state.ExeSha256, StringComparison.OrdinalIgnoreCase))
+                        if (state != null && state.BuildStampUtcMs > currentBuild)
                         {
-                            Process.Start(new ProcessStartInfo
+                            lastWaitedSharedBuild = Math.Max(lastWaitedSharedBuild, state.BuildStampUtcMs);
+                            if (File.Exists(exePath) &&
+                                string.Equals(HashFileForRestart(exePath), state.ExeSha256, StringComparison.OrdinalIgnoreCase))
                             {
-                                FileName = exePath,
-                                WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Path.GetDirectoryName(exePath),
-                                UseShellExecute = true
-                            });
-                            return;
+                                using (Process.Start(restart)) { }
+                                return;
+                            }
                         }
                     }
                 }
@@ -683,7 +693,28 @@ namespace Clipman
                 {
                 }
 
-                Thread.Sleep(1500);
+                var remaining = timeoutMs - unchecked(Environment.TickCount - start);
+                if (remaining <= 0) break;
+                Thread.Sleep(Math.Min(1500, remaining));
+            }
+
+            try
+            {
+                // The helper is a copy of the build that stood down. Only resume those exact bytes.
+                if (currentBuild != BuildInfo.BuildStampUtcMs ||
+                    !string.Equals(HashFileForRestart(exePath), HashFileForRestart(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteUpdateHistory(restart.WorkingDirectory, "Shared update timed out. The previous executable could not be verified.");
+                    return;
+                }
+
+                restart.Arguments = SharedUpdateWaitedBuildOption + " " + lastWaitedSharedBuild;
+                using (Process.Start(restart)) { }
+                WriteUpdateHistory(restart.WorkingDirectory, "Shared update timed out. Restarted the previous Clipman build.");
+            }
+            catch (Exception ex)
+            {
+                WriteUpdateHistory(restart.WorkingDirectory, "Shared update timed out. Could not restart Clipman: " + ex.Message);
             }
         }
 

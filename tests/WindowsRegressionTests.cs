@@ -17,9 +17,27 @@ namespace Clipman.Tests
     {
         private static int failures;
 
+        private const string SharedRestartProbeFile = "shared-restart-probe.txt";
+
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
+            var probePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SharedRestartProbeFile);
+            if (File.Exists(probePath))
+            {
+                using (var current = System.Diagnostics.Process.GetCurrentProcess())
+                {
+                    File.WriteAllLines(probePath + ".pending", new[] { current.Id.ToString() }.Concat(args));
+                    File.Move(probePath + ".pending", probePath + ".result");
+                }
+                return 0;
+            }
+            Run("a timed-out shared update restarts only the unchanged executable", TimedOutSharedUpdateRestartsPreviousBuild);
+            Run("BBC tracking cleanup preserves other parameters", BbcTrackingCleanupPreservesOtherParameters);
+            if (args.SequenceEqual(new[] { "--test-update-and-tracking" }))
+            {
+                return failures == 0 ? 0 : 1;
+            }
             Run("multi-copy marks selected entries with one save", MultiCopyMarksEntriesWithOneSave);
             Run("queued copy timestamps flush to the correct history", QueuedCopyTimestampsFlushToTheCorrectHistory);
             Run("clearing shared history prevents a stale device from bringing it back", ClearHistorySurvivesStaleDevice);
@@ -3725,6 +3743,81 @@ namespace Clipman.Tests
                 "ClipMerge window bounds are not enforced.");
             Assert(ClipMergeDetector.ResolveSeparator("NewLine", "") == Environment.NewLine, "The default separator is not one new line.");
             Assert(ClipMergeDetector.ResolveSeparator("Custom", "\\n--\\t") == "\n--\t", "Custom separator escapes were not decoded.");
+        }
+
+        private static void BbcTrackingCleanupPreservesOtherParameters()
+        {
+            const string article = "https://www.bbc.co.uk/news/articles/c6j4rr48158do";
+            const string tracking = "?at_ptr_name=facebook_page&at_format=link&at_link_origin=BBC_Nottingham" +
+                "&at_campaign_type=owned&at_bbc_team=editorial&at_link_id=fixture&at_link_type=web_link" +
+                "&at_campaign=Social_Flow&at_medium=social&app-referrer=deep-link";
+            Assert(UrlTrackingCleaner.CleanText(article + tracking) == article, "The BBC article retained tracking data.");
+            Assert(UrlTrackingCleaner.CleanForSharing(article + tracking + "&page=2#details") == article + "?page=2#details",
+                "Cleaning removed the article query or fragment.");
+            Assert(UrlTrackingCleaner.CleanText("https://bbc.com/news?%41T_medium=social") == "https://bbc.com/news",
+                "An encoded BBC tracking key was not removed.");
+            const string other = "https://bbc.co.uk.example.com/?at_format=link&app-referrer=deep-link";
+            Assert(UrlTrackingCleaner.CleanText(other) == other, "BBC-specific parameters were stripped on another host.");
+        }
+
+        private static void TimedOutSharedUpdateRestartsPreviousBuild()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "ClipmanSharedRestart-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            var executable = Path.Combine(root, "clipman.exe");
+            var statePath = Path.Combine(root, "state.json");
+            var result = Path.Combine(root, SharedRestartProbeFile + ".result");
+            var newerBuild = BuildInfo.BuildStampUtcMs + 1000;
+            var wait = typeof(Program).GetMethod("WaitRestartFromCommandLine", BindingFlags.NonPublic | BindingFlags.Static);
+            var arguments = new[] { "--restart-exe", executable, "--restart-working-dir", root,
+                "--restart-state", statePath, "--restart-current-build", BuildInfo.BuildStampUtcMs.ToString(),
+                "--restart-timeout-ms", "100" };
+            try
+            {
+                File.WriteAllText(Path.Combine(root, SharedRestartProbeFile), string.Empty);
+                File.Copy(Assembly.GetExecutingAssembly().Location, executable);
+                var state = new SharedUpdateState
+                {
+                    BuildStampUtcMs = newerBuild,
+                    ExeSha256 = new string('a', 64),
+                    UpdatedByMachine = "Other machine"
+                };
+                JsonUtil.SaveAtomic(statePath, state);
+                wait.Invoke(null, new object[] { arguments });
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                while (!File.Exists(result) && timer.ElapsedMilliseconds < 3000)
+                {
+                    Thread.Sleep(20);
+                }
+                Assert(File.Exists(result), "When the new executable failed to sync, Clipman stayed closed.");
+                var launched = File.ReadAllLines(result);
+                try
+                {
+                    using (var child = System.Diagnostics.Process.GetProcessById(int.Parse(launched[0])))
+                    {
+                        Assert(child.WaitForExit(2000), "The restart probe did not exit.");
+                    }
+                }
+                catch (ArgumentException) { }
+                Assert(launched.Skip(1).SequenceEqual(new[] { "--shared-update-waited-build", newerBuild.ToString() }),
+                    "Restarting did not remember the update that had already timed out.");
+                Assert(SharedUpdateStateStore.ShouldStandDownForBuild(state, 0) &&
+                    !SharedUpdateStateStore.ShouldStandDownForBuild(state, newerBuild),
+                    "Clipman repeated a wait that had already timed out.");
+                state.BuildStampUtcMs++;
+                Assert(SharedUpdateStateStore.ShouldStandDownForBuild(state, newerBuild),
+                    "Clipman ignored a subsequent shared build.");
+
+                File.Delete(result);
+                File.AppendAllText(executable, "changed executable");
+                wait.Invoke(null, new object[] { arguments });
+                Thread.Sleep(200);
+                Assert(!File.Exists(result), "The timed-out updater restarted an unverified executable.");
+            }
+            finally
+            {
+                Directory.Delete(root, true);
+            }
         }
 
         private static void SharedExecutableUpdatesRequireInstallLocalSettings()

@@ -78,6 +78,7 @@ namespace Clipman
         private int secretHotkeysRegistered;
         private string lastClipboardPrivacySignal = "None";
         private string lastHandledCloseRequestId = string.Empty;
+        private readonly long lastWaitedSharedBuild;
         private string lastAutoCopiedRemoteEntryId = string.Empty;
         private long lastAutoCopiedRemoteEntryStamp;
         private string databasePassword = string.Empty;
@@ -93,8 +94,9 @@ namespace Clipman
             public Uri Uri { get; set; }
         }
 
-        public ClipmanApplicationContext()
+        public ClipmanApplicationContext(long lastWaitedSharedBuild)
         {
+            this.lastWaitedSharedBuild = lastWaitedSharedBuild;
             RichImageFileDropData.Cleanup();
             appDirectory = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
             settingsStore = new SettingsStore(appDirectory, Program.WriteRuntimeLog);
@@ -3261,7 +3263,7 @@ namespace Clipman
             string reason;
             if (!SharedUpdateStateStore.ShouldRestartForState(sharedExecutableSettingsDirectory, Application.ExecutablePath, out state, out reason))
             {
-                if (SharedUpdateStateStore.IsNewerStateFromAnotherMachine(state))
+                if (SharedUpdateStateStore.ShouldStandDownForBuild(state, lastWaitedSharedBuild))
                 {
                     if (invoker != null && invoker.IsHandleCreated)
                     {

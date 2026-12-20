@@ -177,10 +177,10 @@ namespace Clipman
             }
         }
 
-        public static bool IsNewerStateFromAnotherMachine(SharedUpdateState state)
+        public static bool ShouldStandDownForBuild(SharedUpdateState state, long lastWaitedBuild)
         {
             if (state == null) return false;
-            if (state.BuildStampUtcMs <= BuildInfo.BuildStampUtcMs) return false;
+            if (state.BuildStampUtcMs <= Math.Max(BuildInfo.BuildStampUtcMs, lastWaitedBuild)) return false;
             if (string.Equals(state.UpdatedByMachine, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) return false;
             return true;
         }
