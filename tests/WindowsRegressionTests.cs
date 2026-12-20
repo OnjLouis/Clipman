@@ -36,6 +36,7 @@ namespace Clipman.Tests
             Run("selecting the current custom folder does not switch to portable storage", CustomFolderIsNotPortableDefault);
             Run("unavailable custom settings do not get replaced by defaults", MissingCustomSettingsDoNotResetPreferences);
             Run("plain F1 is never captured as a global hotkey", PlainF1IsNeverCaptured);
+            Run("registered shortcuts record into the focused editor", RegisteredShortcutsRecordIntoFocusedEditor);
             Run("context help preserves explanations without private values", ContextHelpPreservesExplanations);
             Run("desktop dialog controls have tailored context help", PreferencesHaveContextHelp);
             Run("Quick Clip restores one existing draft", QuickClipRestoresOneExistingDraft);
@@ -626,6 +627,28 @@ namespace Clipman.Tests
                             "Plain F1 must not replace an entry or secret shortcut.");
                     }
                 }
+            }
+        }
+
+        private static void RegisteredShortcutsRecordIntoFocusedEditor()
+        {
+            using (var form = new Form())
+            using (var otherForm = new Form())
+            {
+                var editor = new HotkeyCaptureBox();
+                var text = new TextBox { Text = "ordinary text" };
+                form.Controls.Add(editor);
+                form.Controls.Add(text);
+                var shortcut = new IntPtr(((int)Keys.Oem5 << 16) | (int)(NativeMethods.Modifiers.Control | NativeMethods.Modifiers.Alt));
+                Assert(HotkeyCaptureBox.TryCapture(editor, form, shortcut), "A registered shortcut must be consumed in the editor.");
+                Assert(editor.Text == "Ctrl+Alt+\\", "The recorder must retain the actual virtual key and modifiers.");
+                var windowsShortcut = new IntPtr(((int)Keys.H << 16) | (int)(NativeMethods.Modifiers.Windows | NativeMethods.Modifiers.Alt));
+                Assert(HotkeyCaptureBox.TryCapture(editor, form, windowsShortcut) && editor.Text == "Alt+Win+H",
+                    "Capture must use the modifier bits carried by the hotkey message.");
+                Assert(!HotkeyCaptureBox.TryCapture(text, form, shortcut) && text.Text == "ordinary text",
+                    "An ordinary focused field must leave the global action available.");
+                Assert(!HotkeyCaptureBox.TryCapture(editor, otherForm, shortcut) && editor.Text == "Alt+Win+H",
+                    "A shortcut editor in a background form must leave the global action available.");
             }
         }
 

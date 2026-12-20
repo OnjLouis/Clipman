@@ -29,8 +29,8 @@ def main():
     Keybinder.init()
     loop = GLib.MainLoop()
 
-    def activated(_keystring, action):
-        emit({"event": "activated", "action": action})
+    def activated(keystring, action):
+        emit({"event": "activated", "action": action, "accelerator": keystring})
 
     requested = [("show", args.show), ("toggle", args.toggle)]
     if args.save:

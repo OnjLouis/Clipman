@@ -1,5 +1,4 @@
 import Foundation
-import Carbon
 import ClipmanCore
 
 final class SettingsStore {
@@ -8,10 +7,10 @@ final class SettingsStore {
     private(set) var loadedSettingsHadRememberDatabasePassword = true
     private let machine: String
 
-    init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    init(applicationSupportURL: URL? = nil) {
+        let support = applicationSupportURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Clipman", isDirectory: true)
-        applicationSupportURL = support
+        self.applicationSupportURL = support
         machine = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         pointerURL = support.appendingPathComponent("settings-location.json")
     }
@@ -77,12 +76,13 @@ final class SettingsStore {
     private func repairInvalidHotkeys(_ settings: inout ClipmanSettings) -> Bool {
         let defaults = ClipmanSettings.defaults(applicationSupport: applicationSupportURL)
         var changed = false
-        if !settings.showHistoryHotkey.isValid || settings.showHistoryHotkey.keyCode == UInt32(kVK_ANSI_Backslash) {
+        if !settings.showHistoryHotkey.isValid {
             settings.showHistoryHotkey = defaults.showHistoryHotkey
             changed = true
         }
         if !settings.toggleMonitoringHotkey.isValid || settings.toggleMonitoringHotkey == settings.showHistoryHotkey {
-            settings.toggleMonitoringHotkey = defaults.toggleMonitoringHotkey
+            settings.toggleMonitoringHotkey = settings.showHistoryHotkey == defaults.toggleMonitoringHotkey
+                ? defaults.showHistoryHotkey : defaults.toggleMonitoringHotkey
             changed = true
         }
         if let saveHotkey = settings.saveCurrentClipboardHotkey,
@@ -114,12 +114,6 @@ final class SettingsStore {
                 settings.quickPasteModes[entryID] = normalized
                 changed = true
             }
-        }
-        if settings.showHistoryHotkey.keyCode == UInt32(kVK_ISO_Section),
-           settings.toggleMonitoringHotkey.keyCode == UInt32(kVK_ANSI_Grave) {
-            settings.showHistoryHotkey = defaults.showHistoryHotkey
-            settings.toggleMonitoringHotkey = defaults.toggleMonitoringHotkey
-            changed = true
         }
         return changed
     }

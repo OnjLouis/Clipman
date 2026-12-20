@@ -111,6 +111,12 @@
   <ul>
     <li>Fixed VoiceOver double-tap to copy from Text and Rich Text history, including Gmail addresses that previously did not copy.</li>
   </ul>
+  <h3>3.1.17 Windows, macOS and Linux</h3>
+  <ul>
+    <li>Recording a Clipman shortcut in Preferences no longer runs its existing action, so you can swap two assigned shortcuts.</li>
+    <li>On macOS, valid Backslash, Grave and ISO Section shortcut assignments are kept after restart.</li>
+    <li>For Linux, download this build and run the included installer to update.</li>
+  </ul>
   <h3>3.1.16 Windows</h3>
   <ul>
     <li>Copying from History, pressing Enter to paste, and using Quick Paste no longer wait for the last-used timestamp to save. If history storage is busy, Quick Paste waits in the background.</li>
@@ -1003,6 +1009,7 @@
   <p>Windows first asks for the clipboard owner application, then falls back to the foreground application if Windows does not expose a useful owner. Mac uses the foreground application reported by macOS when the clipboard change is captured. Some background hotkeys or automation tools may still be attributed to the foreground application because operating systems do not always preserve reliable source metadata.</p>
 
   <p>Global hotkey fields accept combinations with modifiers and one real key, such as <code>Ctrl+Alt+\</code>, <code>Ctrl+Shift+H</code>, <code>Option+Shift+1</code>, or <code>Control+Option+F1</code>. Two modifiers are safest. For compatibility with existing clipboard-manager habits, Clipman also allows one modifier with function keys or with the grave/accent and backslash-style punctuation keys. Single-modifier letters, numbers, comma, space, Tab, Delete, Backspace, Escape, and reserved operating-system shortcuts are rejected. Clipman warns before saving a single-modifier global hotkey because it may conflict with another app or keyboard layout.</p>
+  <p>While a desktop shortcut field has focus, pressing a Clipman global shortcut records the combination without running its action. To swap two shortcuts, enter both assignments in Preferences before saving or closing the window.</p>
 
   <p><strong>Storage and Password:</strong> Choose the shared Clipman data folder, set or change the history password, choose whether this computer remembers the password, remove password encryption, and manage ignored applications. Clipman stores shared text history as <code>clipman-history.clipdb</code> inside the chosen folder.</p>
 

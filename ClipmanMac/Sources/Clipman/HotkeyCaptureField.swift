@@ -33,15 +33,22 @@ final class HotkeyCaptureField: NSTextField {
         isSelectable = false
         focusRingType = .default
         setAccessibilityRole(.textField)
-        setContextHelp("Press a valid global shortcut. Two modifiers are safest. One modifier is allowed only with function keys, Grave, Backslash, or ISO section. Press Delete or Backspace to clear this hotkey. Plain F1 opens help without changing the shortcut.")
+        setContextHelp("Press a valid global shortcut. Clipman's shortcuts pause while this field has focus. Two modifiers are safest. One modifier is allowed only with function keys, Grave, Backslash, or ISO section. Press Delete or Backspace to clear this hotkey. Plain F1 opens help without changing the shortcut.")
     }
 
     override func becomeFirstResponder() -> Bool {
         let becameFirstResponder = super.becomeFirstResponder()
         if becameFirstResponder {
             trackedModifiers = []
+            HotkeyManager.captureFocusChanged(self, focused: true)
         }
         return becameFirstResponder
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { HotkeyManager.captureFocusChanged(self, focused: false) }
+        return resigned
     }
 
     override func textShouldBeginEditing(_ textObject: NSText) -> Bool {

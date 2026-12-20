@@ -6,6 +6,27 @@ using System.Windows.Forms;
 
 namespace Clipman
 {
+    internal sealed class HotkeyCaptureBox : TextBox
+    {
+        internal static bool TryCapture(Control focusedControl, Form foregroundForm, IntPtr hotkeyMessage)
+        {
+            var field = focusedControl as HotkeyCaptureBox;
+            if (field == null || foregroundForm == null || field.FindForm() != foregroundForm) return false;
+
+            // WM_HOTKEY carries the original modifiers even after their keys have been released.
+            var value = unchecked((uint)hotkeyMessage.ToInt64());
+            var key = (Keys)(value >> 16);
+            var modifiers = (NativeMethods.Modifiers)(value & 0xffff);
+            if ((modifiers & NativeMethods.Modifiers.Control) != 0) key |= Keys.Control;
+            if ((modifiers & NativeMethods.Modifiers.Alt) != 0) key |= Keys.Alt;
+            if ((modifiers & NativeMethods.Modifiers.Shift) != 0) key |= Keys.Shift;
+            var text = HotkeyDefinition.FromKeys(key, (modifiers & NativeMethods.Modifiers.Windows) != 0);
+            HotkeyDefinition parsed;
+            if (HotkeyDefinition.TryParse(text, out parsed)) field.Text = text;
+            return true;
+        }
+    }
+
     internal sealed class HotkeyDefinition
     {
         public NativeMethods.Modifiers Modifiers { get; private set; }

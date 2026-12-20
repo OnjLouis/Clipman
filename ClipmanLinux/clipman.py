@@ -1509,7 +1509,7 @@ class GlobalHotkeys:
             self.quick_registered = {key[6:]: bool(value) for key, value in registered.items() if key.startswith("quick:")}
             self.application.hotkey_registration_changed()
         elif event == "activated":
-            self.application.handle_global_hotkey(message.get("action"))
+            self.application.handle_global_hotkey(message.get("action"), message.get("accelerator"))
         return False
 
     def summary(self):
@@ -4948,7 +4948,19 @@ class ClipmanApplication(Gtk.Application):
         self.set_status(message, True)
         return False
 
-    def handle_global_hotkey(self, action):
+    def handle_global_hotkey(self, action, accelerator=None):
+        for window in Gtk.Window.get_toplevels():
+            if not window.is_active():
+                continue
+            focus = window.get_focus()
+            if focus is None:
+                continue
+            # Gtk.Entry may delegate keyboard focus to its internal Gtk.Text widget.
+            recorder = focus if isinstance(focus, HotkeyEntry) else focus.get_ancestor(HotkeyEntry)
+            if recorder is not None:
+                if accelerator:
+                    recorder.set_accelerator(accelerator)
+                return
         if action == "show":
             self.toggle_history_window()
         elif action == "toggle":

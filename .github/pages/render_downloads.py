@@ -39,6 +39,8 @@ def select_downloads(pages, repo):
             if tag.startswith("mac-") and not platform.startswith("mac_"):
                 continue
             name = pattern.format(version=version)
+            if platform == "linux" and name not in uploaded_names:
+                name = name.removesuffix(".tar.gz") + "-manual.tar.gz"
             if name not in uploaded_names or (platform == "windows" and name + ".sig" not in uploaded_names):
                 continue
             downloads[f"{platform}_version"] = version

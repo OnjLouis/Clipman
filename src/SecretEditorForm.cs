@@ -80,7 +80,7 @@ namespace Clipman
 
             var hotkeyLabel = new Label { Text = "Quick &Paste hotkey:", AutoSize = true, Location = new Point(12, 168) };
             Controls.Add(hotkeyLabel);
-            hotkeyBox = new TextBox
+            hotkeyBox = new HotkeyCaptureBox
             {
                 Location = new Point(130, 164),
                 Width = 210,

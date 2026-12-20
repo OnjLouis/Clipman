@@ -405,7 +405,7 @@ assert module.normalize_rich_text({"html_fragment": "x" * (module.MAX_RICH_HTML_
 hotkey_events = []
 hotkey_application = types.SimpleNamespace(
     hotkey_registration_changed=lambda: hotkey_events.append("ready"),
-    handle_global_hotkey=lambda action: hotkey_events.append(action),
+    handle_global_hotkey=lambda action, accelerator: hotkey_events.append((action, accelerator)),
 )
 hotkey_manager = types.SimpleNamespace(
     generation=7, show_registered=False, toggle_registered=False,
@@ -418,9 +418,9 @@ assert hotkey_manager.show_registered and hotkey_manager.toggle_registered
 assert hotkey_manager.save_registered
 assert hotkey_manager.quick_clip_registered
 assert hotkey_manager.quick_registered == {"entry": True}
-assert module.GlobalHotkeys._deliver(hotkey_manager, {"event": "activated", "action": "show"}, 7) is False
+assert module.GlobalHotkeys._deliver(hotkey_manager, {"event": "activated", "action": "show", "accelerator": "<Control><Alt>g"}, 7) is False
 assert module.GlobalHotkeys._deliver(hotkey_manager, {"event": "activated", "action": "toggle"}, 7) is False
-assert hotkey_events == ["ready", "show", "toggle"]
+assert hotkey_events == ["ready", ("show", "<Control><Alt>g"), ("toggle", None)]
 
 pending = types.SimpleNamespace(pending_open_file="/tmp/example.clpconf", opened=[])
 pending._open_connection_path = lambda path, configuring=False: pending.opened.append((path, configuring))

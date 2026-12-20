@@ -77,6 +77,9 @@ namespace Clipman
         public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetFocus();
+
+        [DllImport("user32.dll")]
         public static extern IntPtr GetClipboardOwner();
 
         [DllImport("user32.dll")]

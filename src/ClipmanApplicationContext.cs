@@ -3402,7 +3402,12 @@ namespace Clipman
             {
                 if (m.Msg == NativeMethods.WM_HOTKEY)
                 {
-                    app.HandleHotkey(m.WParam.ToInt32());
+                    var focused = Control.FromHandle(NativeMethods.GetFocus());
+                    var foreground = Control.FromHandle(NativeMethods.GetForegroundWindow()) as Form;
+                    if (!HotkeyCaptureBox.TryCapture(focused, foreground, m.LParam))
+                    {
+                        app.HandleHotkey(m.WParam.ToInt32());
+                    }
                     return;
                 }
 

@@ -24,6 +24,15 @@ def release(tag, *names, **fields):
 
 
 class DownloadSelectionTests(unittest.TestCase):
+    def test_manual_linux_archive_appears_on_the_download_page(self):
+        latest = "Clipman-Linux-GUI-3.1.17-linux-x86_64-manual.tar.gz"
+        downloads = select_downloads([[
+            release("v3.1.17", latest),
+            release("v3.1.9", "Clipman-Linux-GUI-3.1.9-linux-x86_64.tar.gz"),
+        ]], REPO)
+        self.assertEqual(downloads["linux_version"], "3.1.17")
+        self.assertEqual(downloads["linux_url"], f"https://github.com/{REPO}/releases/download/v3.1.17/{latest}")
+
     def test_each_platform_gets_its_own_latest_release(self):
         downloads = select_downloads([
             [release("v3.1.15", "Clipman-3.1.15.zip", "Clipman-Windows-x64-3.1.15.zip",

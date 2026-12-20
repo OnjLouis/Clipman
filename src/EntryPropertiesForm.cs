@@ -116,7 +116,7 @@ namespace Clipman
 
             var quickCopyHotkeyLabel = new Label { Text = "Quick Paste &hotkey:", Location = new Point(12, 116), AutoSize = true };
             Controls.Add(quickCopyHotkeyLabel);
-            quickCopyHotkeyBox = new TextBox
+            quickCopyHotkeyBox = new HotkeyCaptureBox
             {
                 Location = new Point(150, 112),
                 Width = 180,

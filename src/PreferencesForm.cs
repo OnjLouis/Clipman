@@ -1361,7 +1361,7 @@ namespace Clipman
 
         private static TextBox NewHotkeyBox(string text, string accessibleName)
         {
-            var box = new TextBox
+            var box = new HotkeyCaptureBox
             {
                 Width = 180,
                 Text = text ?? string.Empty,
