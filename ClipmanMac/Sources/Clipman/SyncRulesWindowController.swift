@@ -7,7 +7,9 @@ import ClipmanCore
 /// list. A document written by a newer Clipman is shown but never edited here.
 @MainActor
 final class SyncRulesWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
-    private let store: ClipStore
+    private let loadPresentation: () -> SyncRulesPresentation
+    private let persist: (SyncRulesDocument, @escaping (String?) -> Void) -> Void
+    private var saving = false
     private var rulesDocument = SyncRulesDocument()
     private var readOnly = false
     private var deviceName = ""
@@ -36,8 +38,19 @@ final class SyncRulesWindowController: NSWindowController, NSTableViewDataSource
     private let deviceNameColumn = NSUserInterfaceItemIdentifier("deviceName")
     private let deviceChannelsColumn = NSUserInterfaceItemIdentifier("deviceChannels")
 
-    init(store: ClipStore) {
-        self.store = store
+    convenience init(store: ClipStore) {
+        self.init(loadPresentation: {
+            SyncRulesPresentation(deviceName: store.syncRulesDeviceName(), readOnly: store.syncRulesReadOnly(),
+                                  document: store.getSyncRules(), subscribedKeys: store.syncSubscribedChannelKeys())
+        }, persist: { document, completion in
+            completion(store.setSyncRules(document))
+        })
+    }
+
+    init(loadPresentation: @escaping () -> SyncRulesPresentation,
+         persist: @escaping (SyncRulesDocument, @escaping (String?) -> Void) -> Void) {
+        self.loadPresentation = loadPresentation
+        self.persist = persist
         let window = SaveShortcutWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -68,11 +81,12 @@ final class SyncRulesWindowController: NSWindowController, NSTableViewDataSource
     /// Reads the document the store currently has in effect, so the editor never
     /// starts from a stale copy after a poll merged another device's edit.
     func reload() {
-        deviceName = store.syncRulesDeviceName()
-        readOnly = store.syncRulesReadOnly()
-        let stored = store.getSyncRules()
+        let presentation = loadPresentation()
+        deviceName = presentation.deviceName
+        readOnly = presentation.readOnly
+        let stored = presentation.document
         storeChannelKeys = Set(SyncRuleEngine.allChannelKeys(stored))
-        storeSubscribedKeys = store.syncSubscribedChannelKeys().map { Set($0) }
+        storeSubscribedKeys = presentation.subscribedKeys.map { Set($0) }
         rulesDocument = stored ?? SyncRulesDocument(
             Clipman: SyncRuleEngine.documentKind,
             Version: SyncRuleEngine.currentVersion,
@@ -421,7 +435,7 @@ final class SyncRulesWindowController: NSWindowController, NSTableViewDataSource
     }
 
     @objc private func saveAndClose(_ sender: Any?) {
-        guard !readOnly else { return }
+        guard !readOnly, !saving else { return }
         rulesDocument.Enabled = enabledCheckbox.state == .on
         rulesDocument.Clipman = SyncRuleEngine.documentKind
         rulesDocument.Version = SyncRuleEngine.currentVersion
@@ -438,19 +452,24 @@ final class SyncRulesWindowController: NSWindowController, NSTableViewDataSource
                 .map { SyncRuleEngine.normalized($0) }
                 .filter { known.contains($0) }
         }
-        if let reason = store.setSyncRules(rulesDocument) {
-            statusLabel.stringValue = reason
-            NSAccessibility.post(
-                element: NSApplication.shared,
-                notification: .announcementRequested,
-                userInfo: [
-                    .announcement: reason,
-                    .priority: NSAccessibilityPriorityLevel.high.rawValue
-                ]
-            )
-            return
+        saving = true
+        persist(rulesDocument) { [weak self] reason in
+            guard let self else { return }
+            self.saving = false
+            if let reason {
+                self.statusLabel.stringValue = reason
+                NSAccessibility.post(
+                    element: NSApplication.shared,
+                    notification: .announcementRequested,
+                    userInfo: [
+                        .announcement: reason,
+                        .priority: NSAccessibilityPriorityLevel.high.rawValue
+                    ]
+                )
+            } else {
+                self.close()
+            }
         }
-        close()
     }
 
     private func select(row: Int, in table: NSTableView) {

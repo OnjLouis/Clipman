@@ -1,6 +1,6 @@
 import Foundation
 
-enum LineEndingStyle {
+enum LineEndingStyle: String, Codable, Sendable {
     case windows
     case unix
     case oldMac

@@ -15,12 +15,14 @@ final class HotkeyManager: NSObject {
     typealias RegisterHotkey = (HotkeyDescriptor, EventHotKeyID) -> (() -> Void)?
 
     var handler: ((Action) -> Void)?
+    var captureChanged: ((Bool) -> Void)?
     private let registerHotkey: RegisterHotkey
     private var releaseHotkeys: [() -> Void] = []
     private var actionsByID: [UInt32: Action] = [:]
     private var registrationSignature: OSType = 0x434C504D
     private var registerConfiguredHotkeys: (() -> Void)?
     private var captureField: HotkeyCaptureField?
+    private var remoteCapture = false
     nonisolated(unsafe) private static weak var current: HotkeyManager?
 
     init(registerHotkey: RegisterHotkey? = nil) {
@@ -65,7 +67,13 @@ final class HotkeyManager: NSObject {
                                    saveCurrentClipboard: saveCurrentClipboard, quickClip: quickClip,
                                    quickCopies: quickCopies, secrets: secrets)
         }
-        if captureField == nil { registerConfiguredHotkeys?() }
+        if captureField == nil && !remoteCapture { registerConfiguredHotkeys?() }
+    }
+
+    func setRemoteCapture(_ active: Bool) {
+        guard active != remoteCapture else { return }
+        remoteCapture = active
+        updateCaptureRegistration()
     }
 
     static func captureFocusChanged(_ field: HotkeyCaptureField, focused: Bool) {
@@ -99,7 +107,12 @@ final class HotkeyManager: NSObject {
         let wasCapturing = captureField != nil
         captureField = field
         if wasCapturing == (field != nil) { return }
-        if field == nil {
+        captureChanged?(field != nil)
+        updateCaptureRegistration()
+    }
+
+    private func updateCaptureRegistration() {
+        if captureField == nil && !remoteCapture {
             registerConfiguredHotkeys?()
         } else {
             // Carbon must release the key for AppKit to deliver it to the capture field.

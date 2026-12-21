@@ -5,7 +5,7 @@ import ClipmanCore
 
 @MainActor
 protocol PreferencesWindowControllerDelegate: AnyObject {
-    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings, passwordToSave: String?) -> Bool
+    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings, passwordToSave: String?, completion: @escaping (Bool) -> Void)
     /// Opens the sync rules editor (sync-rules-spec.md sections 3 and 4). The
     /// app controller owns the clip store the editor reads and writes.
     func preferencesWindowShowSyncRules(_ controller: PreferencesWindowController)
@@ -70,6 +70,7 @@ private let includeImagesEnabledAccessibilityHelp = "When checked, standalone PN
 
 final class PreferencesWindowController: NSWindowController, HotkeyCaptureFieldDelegate {
     weak var preferencesDelegate: PreferencesWindowControllerDelegate?
+    private var saving = false
     private var settings: ClipmanSettings
     private var historyIsEncrypted: Bool
     private var rememberedPasswordExists: Bool
@@ -641,6 +642,7 @@ final class PreferencesWindowController: NSWindowController, HotkeyCaptureFieldD
     }
 
     @objc private func saveClicked() {
+        guard !saving else { return }
         guard let show = showHotkeyField.descriptor ?? HotkeyDescriptor.parse(showHotkeyField.stringValue), show.isValid else {
             statusLabel.stringValue = "Show history hotkey must use two modifiers, or one modifier with F1-F12, Grave, Backslash, or ISO section. Escape, Tab, Backspace, Return, Space, and Command+Grave are not available."
             return
@@ -774,11 +776,15 @@ final class PreferencesWindowController: NSWindowController, HotkeyCaptureFieldD
         settings.quickClipHotkey = quickClipHotkey
         settings.ignoredApplications = normalizedIgnoredApplications(ignoredApplicationsView.string)
         let password = enteredPassword.isEmpty ? nil : enteredPassword
-        guard preferencesDelegate?.preferencesWindow(self, didUpdate: settings, passwordToSave: password) != false else {
-            return
+        guard let preferencesDelegate else { return }
+        saving = true
+        preferencesDelegate.preferencesWindow(self, didUpdate: settings, passwordToSave: password) { [weak self] succeeded in
+            guard let self else { return }
+            self.saving = false
+            guard succeeded else { return }
+            self.statusLabel.stringValue = "Preferences saved."
+            self.window?.close()
         }
-        statusLabel.stringValue = "Preferences saved."
-        window?.close()
     }
 
     private func confirmSingleModifierHotkeys(show: HotkeyDescriptor, toggle: HotkeyDescriptor, saveCurrentClipboard: HotkeyDescriptor?, quickClip: HotkeyDescriptor?) -> Bool {

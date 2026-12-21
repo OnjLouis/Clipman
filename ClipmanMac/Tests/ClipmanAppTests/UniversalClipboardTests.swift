@@ -87,9 +87,10 @@ final class UniversalClipboardTests: XCTestCase {
 
 @MainActor private final class PreferencesSaveSpy: PreferencesWindowControllerDelegate {
     var saved: ClipmanSettings?
-    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings, passwordToSave: String?) -> Bool {
+    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings,
+                           passwordToSave: String?, completion: @escaping (Bool) -> Void) {
         saved = settings
-        return true
+        completion(true)
     }
     func preferencesWindowShowSyncRules(_ controller: PreferencesWindowController) {}
 }

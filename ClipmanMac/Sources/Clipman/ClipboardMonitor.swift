@@ -514,7 +514,9 @@ final class ClipboardMonitor: @unchecked Sendable {
     }
 
     private func isClipmanForegroundApplication() -> Bool {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == NSRunningApplication.current.processIdentifier
+        guard let foreground = NSWorkspace.shared.frontmostApplication else { return false }
+        return foreground.processIdentifier == NSRunningApplication.current.processIdentifier
+            || foreground.bundleIdentifier == HistoryForeground.bundleIdentifier
     }
 
     private func shouldSkipPasteboardTypes(_ types: [String], includeIgnoredApplications: Bool) -> Bool {

@@ -51,6 +51,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>Clipman</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
   <key>CFBundleShortVersionString</key>
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
@@ -70,6 +72,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+zsh "$ROOT/Scripts/bundle-processes.sh" "$BIN_DIR" "$APP" "$VERSION" "$BUILD_VERSION" --sign -
 codesign --force --sign - "$APP" >"$LOG_DIR/mac-dev-codesign.log" 2>&1 || true
 
 if [[ "${1:-}" == "--restart" ]]; then

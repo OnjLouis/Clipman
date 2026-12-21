@@ -111,6 +111,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>Clipman</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
   <key>CFBundleShortVersionString</key>
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
@@ -137,6 +139,8 @@ if ! security find-identity -v -p codesigning | grep -Fq "\"$SIGNING_IDENTITY\""
   exit 1
 fi
 
+lipo -verify_arch "$ARCH" "$BIN_DIR/ClipmanUnlock"
+zsh "$ROOT/Scripts/bundle-processes.sh" "$BIN_DIR" "$APP" "$VERSION" "$BUILD_VERSION" --options runtime --timestamp --sign "$SIGNING_IDENTITY"
 codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
 

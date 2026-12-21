@@ -10,7 +10,6 @@ private enum ExportPasswordChoice {
     case none
 }
 
-private let f1KeyEquivalent = String(UnicodeScalar(NSF1FunctionKey)!)
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, ClipStoreDelegate, FileHistoryStoreDelegate, ClipboardMonitorDelegate, HistoryWindowControllerDelegate, PreferencesWindowControllerDelegate, SecretsWindowControllerDelegate {
@@ -29,6 +28,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     private var secretStore: SecretStore!
     private var statusItem: NSStatusItem!
     private var historyWindow: HistoryWindowController!
+    private var historyProcess: HistoryProcess?
+    private var pendingHistoryTab: String?
+    private var pendingHistoryShow = false
+    private var pendingQuickClip: Bool?
+    private var pendingForegroundEvent: HistoryEvent?
+    private var remoteHistoryVisible = false
+    private var remoteSecretsAuthorized = false
+    private var pendingRemoteSecretPaste: String?
+    private var standaloneUnlock: StandaloneUnlock?
     private var preferencesWindow: PreferencesWindowController?
     private var secretsWindow: SecretsWindowController?
     private var syncRulesWindow: SyncRulesWindowController?
@@ -133,6 +141,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             confirmDeletions: settings.confirmDeletions
         )
         configureHistoryQuickCopyState()
+        configureHistoryProcess()
         sounds.isEnabled = settings.soundsEnabled
         monitor.delegate = self
         monitor.isEnabled = settings.monitoringEnabled
@@ -172,7 +181,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
         registerHotkeys()
         RuntimeLogger.debug("Global hotkeys registered.")
-        buildMainMenu()
+        if historyProcess == nil { buildMainMenu() }
         NotificationCenter.default.addObserver(self, selector: #selector(managedWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(managedWindowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(editingFocusChanged(_:)), name: NSControl.textDidBeginEditingNotification, object: nil)
@@ -262,6 +271,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         ContextHelp.shared.stop()
         RuntimeLogger.debug("Application termination started.")
         NotificationCenter.default.removeObserver(self)
+        historyProcess?.stop()
+        standaloneUnlock?.cancel()
         monitor.stop()
         hotkeys.unregisterAll()
         updateTimer?.invalidate()
@@ -306,7 +317,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 		if let window { openManagedWindowIDs.insert(ObjectIdentifier(window)) }
 		emptyActivationPending = false
 		NSApp.unhide(nil)
-		if NSApp.activationPolicy() != .regular {
+		if historyProcess == nil, NSApp.activationPolicy() != .regular {
 			guard NSApp.setActivationPolicy(.regular) else {
 				RuntimeLogger.debug("Could not show Clipman in the Dock while opening a window.")
 				present()
@@ -380,95 +391,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func buildMainMenu() {
-		let mainMenu = NSMenu(title: "Clipman")
-		let appMenu = NSMenu(title: "Clipman")
-		mainMenu.addItem(mainMenuRoot("Clipman", submenu: appMenu))
-		appMenu.addItem(mainMenuItem("About Clipman", action: #selector(showAbout(_:))))
-		appMenu.addItem(.separator())
-		appMenu.addItem(mainMenuItem("Preferences...", action: #selector(showPreferences(_:)), key: ","))
-		appMenu.addItem(mainMenuItem("Check for Updates...", action: #selector(checkForUpdates(_:)), key: f1KeyEquivalent, modifiers: [.shift]))
-		appMenu.addItem(mainMenuItem("Secrets...", action: #selector(showSecrets(_:)), key: "e", modifiers: [.command, .shift]))
-		appMenu.addItem(mainMenuItem("Toggle Monitoring", action: #selector(toggleMonitoring(_:))))
-		appMenu.addItem(.separator())
-		appMenu.addItem(mainMenuItem("Hide Clipman", action: #selector(hideClipman(_:)), key: "h"))
-		appMenu.addItem(mainMenuItem("Quit Clipman", action: #selector(quit(_:)), key: "q"))
-
-		for title in ["File", "Edit", "Actions", "Groups", "Quick Paste", "View"] {
-			let menu = NSMenu(title: title)
-			menu.delegate = self
-			mainMenu.addItem(mainMenuRoot(title, submenu: menu))
-		}
-
-		let windowMenu = NSMenu(title: "Window")
-		windowMenu.addItem(mainMenuItem("Show History", action: #selector(showHistory(_:))))
-		windowMenu.addItem(mainMenuItem("Show File History", action: #selector(showFileHistory(_:))))
-		windowMenu.addItem(mainMenuItem("Show Preferences", action: #selector(showPreferences(_:))))
-		windowMenu.addItem(.separator())
-		windowMenu.addItem(mainMenuItem("Minimize", action: #selector(minimizeFrontWindow(_:)), key: "m"))
-		mainMenu.addItem(mainMenuRoot("Window", submenu: windowMenu))
-		NSApp.windowsMenu = windowMenu
-
-		let helpMenu = NSMenu(title: "Help")
-		helpMenu.addItem(mainMenuItem("Help for Focused Control", action: #selector(showContextHelp(_:)), key: f1KeyEquivalent, modifiers: []))
-		helpMenu.addItem(mainMenuItem("Clipman Manual", action: #selector(openManual(_:))))
-		helpMenu.addItem(mainMenuItem("Version History...", action: #selector(openVersionHistory(_:))))
-		helpMenu.addItem(mainMenuItem("Project Page", action: #selector(openProjectPage(_:)), key: f1KeyEquivalent, modifiers: [.control]))
-		helpMenu.addItem(mainMenuItem("Contact", action: #selector(openContactPage(_:))))
-		helpMenu.addItem(mainMenuItem("Donate", action: #selector(openDonatePage(_:))))
-		helpMenu.addItem(.separator())
-		helpMenu.addItem(mainMenuItem("Diagnostics...", action: #selector(showDiagnostics(_:)), key: f1KeyEquivalent, modifiers: [.option]))
-		helpMenu.addItem(mainMenuItem("Open Settings Folder", action: #selector(openSettingsFolder(_:))))
-		mainMenu.addItem(mainMenuRoot("Help", submenu: helpMenu))
-		NSApp.helpMenu = helpMenu
-		NSApp.mainMenu = mainMenu
-		updateStatusItem()
-		refreshNativeMenus()
+        ClipmanMenus.install(for: self)
+        updateStatusItem()
+        refreshNativeMenus()
     }
 
-	private func mainMenuRoot(_ title: String, submenu: NSMenu) -> NSMenuItem {
-		let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-		item.submenu = submenu
-		return item
-	}
-
-	private func mainMenuItem(_ title: String, action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = [.command], target: AnyObject? = nil) -> NSMenuItem {
-		let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-		item.keyEquivalentModifierMask = modifiers
-		item.target = target ?? self
-		return item
-	}
-
-	func menuNeedsUpdate(_ menu: NSMenu) {
-		let historyIsKey = NSApp.keyWindow === historyWindow.window
-		let useStandardEditMenu = menu.title == "Edit" && (!historyIsKey || NSApp.keyWindow?.firstResponder is NSTextView)
-		menu.autoenablesItems = useStandardEditMenu
-		menu.removeAllItems()
-		if menu.title == "File" {
-			menu.addItem(mainMenuItem("New Quick Clip...", action: #selector(showQuickClip(_:)), key: "n"))
-			menu.addItem(.separator())
-		}
-		if useStandardEditMenu {
-			for (title, action, key) in [
-				("Cut", #selector(NSText.cut(_:)), "x"),
-				("Copy", #selector(NSText.copy(_:)), "c"),
-				("Paste", #selector(NSText.paste(_:)), "v"),
-				("Select All", #selector(NSText.selectAll(_:)), "a")
-			] {
-				menu.addItem(mainMenuItem(title, action: action, key: key, target: nil))
-				menu.items.last?.target = nil
-			}
-		} else {
-			historyWindow.populateNativeMenu(menu, enabled: historyIsKey)
-		}
-		if menu.title == "File" {
-			menu.addItem(.separator())
-			menu.addItem(mainMenuItem("Save Current Clipboard to History", action: #selector(saveCurrentClipboard(_:))))
-			menu.addItem(.separator())
-			let close = mainMenuItem("Close Window", action: #selector(closeFrontWindow(_:)), key: "w")
-			close.isEnabled = NSApp.keyWindow != nil
-			menu.addItem(close)
-		}
-	}
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        ClipmanMenus.update(menu, for: self, history: historyWindow)
+    }
 
 	@objc private func closeFrontWindow(_ sender: Any?) {
 		NSApp.keyWindow?.performClose(sender)
@@ -539,6 +469,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     @objc private func showHistory(_ sender: Any?) {
+        if let historyProcess {
+            let tab = settings.dynamicHistoryMode && receivedHistoryTabPending ? lastReceivedHistoryTab : nil
+            receivedHistoryTabPending = false
+            openHistoryProcess(historyProcess, tab: tab)
+            return
+        }
         if restoreEntryEditorIfNeeded() { return }
         rememberPreviousFrontmostApplication()
         refreshHistoryWindow()
@@ -552,6 +488,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func toggleHistoryFromHotkey() {
+        if historyProcess != nil, remoteHistoryVisible {
+            closeHistory(historyWindow)
+            return
+        }
         if historyWindow.isHistoryVisible {
             historyWindow.hide()
             return
@@ -564,6 +504,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 	}
 
     @objc private func showFileHistory(_ sender: Any?) {
+        if let historyProcess {
+            openHistoryProcess(historyProcess, tab: HistoryTabID.files)
+            return
+        }
         showHistory(sender)
         historyWindow.showFileHistory()
     }
@@ -575,6 +519,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                 title: "Clipman Secrets",
                 message: "Secrets require a history password. Open Preferences, set a history password, and remember it in Keychain if you want secrets available after restart."
             )
+            return
+        }
+        if historyProcess != nil {
+            guard standaloneUnlock == nil else { return }
+            let unlock = StandaloneUnlock()
+            standaloneUnlock = unlock
+            let response = unlock.run(
+                title: "Unlock Clipman Secrets",
+                message: "Enter the current history password to open Secrets.",
+                fieldLabel: "Current history password"
+            )
+            standaloneUnlock = nil
+            switch response {
+            case .accepted(let password):
+                guard password == currentPassword else {
+                    _ = StandaloneUnlock().run(
+                        title: "Clipman Secrets",
+                        message: "The history password did not match. Secrets were not opened.",
+                        fieldLabel: nil
+                    )
+                    return
+                }
+                remoteSecretsAuthorized = true
+                if !presentInHistoryProcess(.secrets(secretSummaries())) {
+                    remoteSecretsAuthorized = false
+                }
+            case .cancelled:
+                break
+            case .unavailable:
+                showInformationalAlert(title: "Could Not Open Secrets", message: "Restart Clipman and try again.")
+            }
             return
         }
         guard confirmSecretsPassword(currentPassword: currentPassword) else { return }
@@ -648,7 +623,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         sounds.play(settings.monitoringEnabled ? .on : .off)
         updateStatusItem()
         rebuildMenu()
-        historyWindow.refreshSteadyStatus()
+        refreshHistoryStatus()
     }
 
     private func quickPasteEntry(id: String) {
@@ -700,14 +675,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         quickPaste(secret: secret)
     }
 
-    private func quickPaste(secret: SecretEntry) {
+    private func quickPaste(secret: SecretEntry, target: pid_t? = nil) {
         guard !secret.Value.isEmpty else {
             NSSound.beep()
             return
         }
         guard ensurePasteAutomationAccess() else { return }
         monitor.writeTemporaryInternalText(secret.Value, restoreAfter: 0.35) {
-            self.sendPasteKeystroke()
+            self.sendPasteKeystroke(to: target)
         }
         sounds.play(.copy)
     }
@@ -940,6 +915,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 
     @objc private func showPreferences(_ sender: Any?) {
         let databasePasswordAvailable = !currentDatabasePassword(for: settings.databasePath).isEmpty
+        if historyProcess != nil {
+            _ = presentInHistoryProcess(.preferences(PreferencesPresentation(
+                settings: settings, encrypted: encryptedHistoryExists(for: settings),
+                rememberedPasswordExists: keychain.hasPassword(for: settings.databasePath),
+                passwordAvailable: databasePasswordAvailable
+            )))
+            return
+        }
         if preferencesWindow == nil {
             preferencesWindow = PreferencesWindowController(
                 settings: settings,
@@ -1239,6 +1222,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 
     private func promptForDatabasePassword(path: String) -> String? {
         RuntimeLogger.debug("Presenting history password prompt.")
+        if openManagedWindowIDs.isEmpty, standaloneUnlock == nil {
+            let unlock = StandaloneUnlock()
+            standaloneUnlock = unlock
+            let response = unlock.run(
+                title: "History Password Required",
+                message: "Enter the password for \(path).",
+                fieldLabel: "History password"
+            )
+            standaloneUnlock = nil
+            switch response {
+            case .accepted(let password): return password.isEmpty ? nil : password
+            case .cancelled: return nil
+            case .unavailable: break
+            }
+        }
         let alert = NSAlert()
         alert.messageText = "History Password Required"
         alert.informativeText = "Enter the password for \(path)."
@@ -1308,7 +1306,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
         updateStatusItem()
         rebuildMenu()
-        historyWindow.refreshSteadyStatus()
+        refreshHistoryStatus()
         if wasAvailable {
             sounds.play(.skip)
         }
@@ -1319,11 +1317,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         serverSyncWarning = message
         updateStatusItem()
         rebuildMenu()
-        historyWindow.refreshSteadyStatus()
+        refreshHistoryStatus()
         // Background connectivity failures are status information, not skipped clipboard actions.
     }
 
     @objc private func showQuickClip(_ sender: Any?) {
+        if let historyProcess {
+            openHistoryProcess(historyProcess, quickClip: true)
+            return
+        }
         if historyWindow.hasEntryEditor {
             if historyWindow.isEntryEditorFocused { historyWindow.hide() }
             else { _ = restoreEntryEditorIfNeeded() }
@@ -1348,7 +1350,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         serverSyncWarning = ""
         updateStatusItem()
         rebuildMenu()
-        historyWindow.refreshSteadyStatus()
+        refreshHistoryStatus()
     }
 
     private func recoverHistoryPassword(after _: Error, area: String) {
@@ -1380,7 +1382,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         guard storageUnavailableReason.isEmpty else {
             updateStatusItem()
             rebuildMenu()
-            historyWindow.refreshSteadyStatus()
+            refreshHistoryStatus()
             return
         }
         updateStatusItem()
@@ -1389,7 +1391,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             monitor.isEnabled = settings.monitoringEnabled
         }
         rebuildMenu()
-        historyWindow.refreshSteadyStatus()
+        refreshHistoryStatus()
     }
 
     private func historySteadyStatusText() -> String {
@@ -1473,7 +1475,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         )
         sounds.play(.copy)
         store.markUsed(entry.Id)
-        controller.hide()
+        closeHistory(controller)
     }
 
     func historyWindow(_ controller: HistoryWindowController, didTogglePin entry: ClipEntry) {
@@ -1537,7 +1539,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }.joined(separator: selectedEntriesSeparator())
         guard monitor.writeInternalText(text) else {
             sounds.play(.skip)
-            controller.reportPasteStatus("Could not copy the selected name and content.")
+            reportHistoryStatus(on: controller, "Could not copy the selected name and content.")
             return
         }
         for entry in entries {
@@ -1545,7 +1547,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
         sounds.play(.copy)
         pasteAfterHistoryHide = settings.pasteAfterEnter
-        controller.hide()
+        closeHistory(controller)
     }
 
     func historyWindow(_ controller: HistoryWindowController, didCut entries: [ClipEntry]) {
@@ -1561,6 +1563,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     func historyWindow(_ controller: HistoryWindowController, didMove entries: [ClipEntry], direction: Int) {
+        guard let first = entries.first else { return }
+        moveHistoryEntries(entries, direction: direction, visibleIDs: controller.visibleEntryIDsForMove(pinned: first.Pinned))
+    }
+
+    private func moveHistoryEntries(_ entries: [ClipEntry], direction: Int, visibleIDs: [String]) {
+        guard !entries.isEmpty else { return }
         settings.sortMode = "Manual"
         settings.sortDescending = false
         try? settingsStore.save(settings)
@@ -1579,12 +1587,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         store.moveEntries(
             ids: entries.map(\.Id),
             direction: direction,
-            visibleIDs: controller.visibleEntryIDsForMove(pinned: entries[0].Pinned)
+            visibleIDs: visibleIDs
         )
     }
 
     func historyWindowDidRequestPaste(_ controller: HistoryWindowController, after entry: ClipEntry?) {
-        if controller.isShowingRichTextHistory,
+        pasteIntoHistory(controller, after: entry, richText: controller.isShowingRichTextHistory)
+    }
+
+    private func pasteIntoHistory(_ controller: HistoryWindowController, after entry: ClipEntry?, richText: Bool) {
+        if richText,
            let fileURLs = RichTextData.localFileURLs(from: NSPasteboard.general) {
             guard settings.richTextHistoryEnabled, settings.includeImagesInRichTextHistory else {
                 reportExplicitImagePasteFailure(
@@ -1616,7 +1628,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                         guard let self, let controller else { return }
                         switch result {
                         case .saved:
-                            controller.reportPasteStatus("Added image to Rich Text history after the selected entry.")
+                            self.reportHistoryStatus(on: controller, "Added image to Rich Text history after the selected entry.")
                             self.sounds.play(.copy)
                         case .refused(let reason):
                             self.reportExplicitImagePasteFailure(reason, in: controller)
@@ -1643,7 +1655,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func reportExplicitImagePasteFailure(_ reason: String, in controller: HistoryWindowController) {
-        controller.reportPasteStatus("Image not added: \(reason)")
+        reportHistoryStatus(on: controller, "Image not added: \(reason)")
         sounds.play(.skip)
         RuntimeLogger.write("Explicit Rich Text image-file paste was refused.", details: reason)
     }
@@ -1933,17 +1945,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         guard let fallbackName = LinkPresentation.make(urlText: expectedText)?.label,
               !fallbackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             sounds.play(.skip)
-            controller.reportPasteStatus(failureReason)
+            reportHistoryStatus(on: controller, failureReason)
             return
         }
         store.setNameIfEmpty(id: entryID, expectedText: expectedText, name: fallbackName) { [weak self, weak controller] saved in
             guard let self, let controller else { return }
             if saved {
                 self.sounds.play(.copy)
-                controller.reportPasteStatus("Website title unavailable; used \(fallbackName) as the link name.")
+                reportHistoryStatus(on: controller, "Website title unavailable; used \(fallbackName) as the link name.")
             } else {
                 self.sounds.play(.skip)
-                controller.reportPasteStatus("The link changed before its address label could be saved as the name.")
+                reportHistoryStatus(on: controller, "The link changed before its address label could be saved as the name.")
             }
         }
     }
@@ -2044,7 +2056,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
         monitor.writeInternalFiles(existing)
         sounds.play(.copy)
-        controller.hide()
+        closeHistory(controller)
     }
 
     func historyWindow(_ controller: HistoryWindowController, didTogglePinFileEvent event: FileClipboardEvent) {
@@ -2249,7 +2261,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 		}
     }
 
-    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings, passwordToSave: String?) -> Bool {
+    func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings,
+                           passwordToSave: String?, completion: @escaping (Bool) -> Void) {
+        completion(applyPreferences(settings, passwordToSave: passwordToSave))
+    }
+
+    private func applyPreferences(_ settings: ClipmanSettings, passwordToSave: String?) -> Bool {
         let previousSettings = self.settings!
         clipMergeDetector.reset()
         let previousDatabasePath = previousSettings.databasePath
@@ -2267,12 +2284,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                 )
                 localDatabasesRekeyed = true
             } catch {
-                let alert = NSAlert()
-                alert.messageText = "Clipman could not change the history password"
-                alert.informativeText = error.localizedDescription
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "Close")
-                alert.runModal()
+                showInformationalAlert(title: "Clipman could not change the history password", message: error.localizedDescription)
                 return false
             }
         }
@@ -2288,12 +2300,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                     to: previousPassword
                 )
             }
-            let alert = NSAlert()
-            alert.messageText = "Clipman could not save Preferences"
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Close")
-            alert.runModal()
+            showInformationalAlert(title: "Clipman could not save Preferences", message: error.localizedDescription)
             return false
         }
         self.settings = settings
@@ -2342,6 +2349,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         fileStore.delegate = self
         fileStore.load()
         secretStore.setDatabaseURL(secretsURL(for: settings))
+        remoteSecretsAuthorized = false
+        pendingRemoteSecretPaste = nil
+        historyProcess?.send(.closeSecrets)
 		secretsWindow?.close()
 		secretsWindow = nil
         historyWindow.configureSort(
@@ -2364,9 +2374,267 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         return true
     }
 
+    private func configureHistoryProcess() {
+        let executable = HistoryProcess.bundleURL.appendingPathComponent("Contents/MacOS/ClipmanWindow")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else { return }
+        let process = HistoryProcess(executable: executable)
+        historyProcess = process
+        process.onReady = { [weak self] in self?.historyProcessDidStart() }
+        process.onCommand = { [weak self] command in self?.handleHistoryCommand(command) }
+        process.onExit = { [weak self] in self?.historyProcessDidExit() }
+    }
+
+    private func openHistoryProcess(_ process: HistoryProcess, tab: String? = nil, quickClip: Bool = false) {
+        if !remoteHistoryVisible { rememberPreviousFrontmostApplication() }
+        if !process.hasWindowProcess {
+            do {
+                try process.launch()
+            } catch {
+                RuntimeLogger.write("Could not open the Clipman History process.", error: error)
+                showInformationalAlert(title: "Could Not Open History", message: "Restart Clipman and try again.")
+                return
+            }
+        }
+        process.cancelCloseRequest()
+        pendingHistoryShow = true
+        pendingHistoryTab = tab ?? pendingHistoryTab
+        if quickClip { pendingQuickClip = !remoteHistoryVisible }
+        remoteHistoryVisible = true
+        if process.isReady { historyProcessDidStart() }
+    }
+
+    @discardableResult
+    private func presentInHistoryProcess(_ event: HistoryEvent) -> Bool {
+        guard let process = historyProcess else { return false }
+        if process.isReady {
+            process.send(event)
+            return true
+        }
+        pendingForegroundEvent = event
+        guard !process.hasWindowProcess else { return true }
+        rememberPreviousFrontmostApplication()
+        do {
+            try process.launch()
+            return true
+        } catch {
+            pendingForegroundEvent = nil
+            RuntimeLogger.write("Could not open the Clipman window process.", error: error)
+            return false
+        }
+    }
+
+    private func historyProcessDidStart() {
+        guard let historyProcess, historyProcess.isReady else { return }
+        if pendingHistoryShow {
+            refreshHistoryWindow()
+            if let closeAfter = pendingQuickClip {
+                historyProcess.send(.quickClip(closeAfter: closeAfter))
+            } else {
+                historyProcess.send(.show(tab: pendingHistoryTab))
+            }
+            pendingHistoryShow = false
+            pendingHistoryTab = nil
+            pendingQuickClip = nil
+        }
+        if let event = pendingForegroundEvent {
+            pendingForegroundEvent = nil
+            historyProcess.send(event)
+        }
+    }
+
+    private func historyProcessDidExit() {
+        hotkeys.setRemoteCapture(false)
+        let showHistory = pendingHistoryShow
+        let tab = pendingHistoryTab
+        let quickClip = pendingQuickClip != nil
+        let foreground = pendingForegroundEvent
+        pendingHistoryShow = false
+        pendingHistoryTab = nil
+        pendingQuickClip = nil
+        pendingForegroundEvent = nil
+        remoteHistoryVisible = false
+        remoteSecretsAuthorized = false
+        pendingRemoteSecretPaste = nil
+        historyWindowDidHide(historyWindow)
+        if showHistory, let historyProcess { openHistoryProcess(historyProcess, tab: tab, quickClip: quickClip) }
+        if let foreground {
+            if case .secrets = foreground { remoteSecretsAuthorized = true }
+            if !presentInHistoryProcess(foreground), case .secrets = foreground { remoteSecretsAuthorized = false }
+        }
+    }
+
+    private func secretSummaries() -> [SecretSummary] {
+        secretStore.entries().map(SecretSummary.init)
+    }
+
+    private func closeHistory(_ controller: HistoryWindowController) {
+        if let historyProcess, historyProcess.hasWindowProcess {
+            pendingHistoryShow = false
+            pendingHistoryTab = nil
+            pendingQuickClip = nil
+            if !historyProcess.isReady { remoteHistoryVisible = false }
+            historyProcess.requestClose()
+        } else {
+            controller.hide()
+        }
+    }
+
+    private func refreshHistoryStatus() {
+        historyWindow.refreshSteadyStatus()
+        historyProcess?.send(.status(historySteadyStatusText()))
+    }
+
+    private func reportHistoryStatus(on controller: HistoryWindowController, _ message: String) {
+        if let historyProcess, historyProcess.hasWindowProcess {
+            historyProcess.send(.feedback(message))
+        } else {
+            controller.reportPasteStatus(message)
+        }
+    }
+
+    private func handleHistoryCommand(_ command: HistoryCommand) {
+        let controller = historyWindow!
+        func entries(_ ids: [String]) -> [ClipEntry] { ids.compactMap { store.entry(id: $0) } }
+        func files(_ ids: [String]) -> [FileClipboardEvent] {
+            let byID = Dictionary(fileStore.events().map { ($0.Id, $0) }, uniquingKeysWith: { _, latest in latest })
+            return ids.compactMap { byID[$0] }
+        }
+
+        switch command {
+        case .ready, .entriesApplied, .closed: break
+        case .showHistory(let tab):
+            if let historyProcess { openHistoryProcess(historyProcess, tab: tab) }
+        case .historyHidden(let otherWindowsVisible):
+            remoteHistoryVisible = false
+            if pasteAfterHistoryHide || !otherWindowsVisible { historyWindowDidHide(controller) }
+        case .choose(let id, let usingEnter):
+            guard let entry = store.entry(id: id) else { return }
+            if usingEnter { historyWindow(controller, didChooseUsingEnter: entry) }
+            else { historyWindow(controller, didChoose: entry) }
+        case .togglePin(let id):
+            if let entry = store.entry(id: id) { historyWindow(controller, didTogglePin: entry) }
+        case .delete(let id):
+            if let entry = store.entry(id: id) { historyWindow(controller, didDelete: entry) }
+        case .edit(let id, let name, let text):
+            if let entry = store.entry(id: id) { historyWindow(controller, didEdit: entry, name: name, text: text) }
+        case .properties(let id, let name, let group, let text, let template, let quickCopy, let hotkey, let mode):
+            guard let entry = store.entry(id: id) else { return }
+            historyWindow(controller, didUpdateProperties: entry, name: name, group: group, text: text,
+                          isTemplate: template, useQuickCopy: quickCopy, quickCopyHotkey: hotkey, quickPasteMode: mode)
+        case .quickClip(let name, let group, let text, let pinned, let template):
+            historyWindow(controller, didCreateQuickClipWithName: name, group: group, text: text,
+                          isPinned: pinned, isTemplate: template)
+        case .copy(let ids): historyWindow(controller, didCopy: entries(ids))
+        case .copySelection(let text): _ = historyWindow(controller, didCopyTextSelection: text)
+        case .copyNameAndContent(let ids): historyWindow(controller, didCopyNameAndContent: entries(ids))
+        case .cut(let ids): historyWindow(controller, didCut: entries(ids))
+        case .push(let ids): historyWindow(controller, didPushToOtherMachines: entries(ids))
+        case .move(let ids, let direction, let visibleIDs):
+            moveHistoryEntries(entries(ids), direction: direction, visibleIDs: visibleIDs)
+        case .paste(let id, let richText):
+            pasteIntoHistory(controller, after: id.flatMap { store.entry(id: $0) }, richText: richText)
+        case .saveClipboard: saveCurrentClipboard(nil)
+        case .importHistory: historyWindowDidRequestImport(controller)
+        case .exportHistory: historyWindowDidRequestExport(controller)
+        case .websiteTitle(let id):
+            if let entry = store.entry(id: id) { historyWindow(controller, didRequestWebsiteTitleFor: entry) }
+        case .cleanTracking(let ids): historyWindow(controller, didCleanURLTracking: entries(ids))
+        case .cleanForSharing(let ids): historyWindow(controller, didCleanLinksForSharing: entries(ids))
+        case .normalizeLineEndings(let ids, let style):
+            historyWindow(controller, didNormalizeLineEndings: entries(ids), style: style)
+        case .setGroup(let group, let ids): historyWindow(controller, didSetGroup: group, for: entries(ids))
+        case .chooseFiles(let ids): historyWindow(controller, didChooseFileEvents: files(ids))
+        case .toggleFilePin(let id):
+            if let event = files([id]).first { historyWindow(controller, didTogglePinFileEvent: event) }
+        case .deleteFile(let id):
+            if let event = files([id]).first { historyWindow(controller, didDeleteFileEvent: event) }
+        case .copyFilePaths(let ids): historyWindow(controller, didCopyFilePaths: files(ids))
+        case .goToFile(let id):
+            if let event = files([id]).first { historyWindow(controller, didRequestGoToFileEvent: event) }
+        case .moveFiles(let ids, let direction):
+            historyWindow(controller, didMoveFileEvents: files(ids), direction: direction)
+        case .clearFiles: historyWindowDidRequestClearNormalFileHistory(controller)
+        case .removeUnavailableFiles: historyWindowDidRequestRemoveUnavailableFileHistory(controller)
+        case .tab(let tab): historyWindow(controller, didChangeHistoryTab: tab)
+        case .tabOrder(let order): historyWindow(controller, didChangeHistoryTabOrder: order)
+        case .sort(let mode, let fileHistory):
+            historyWindow(controller, didChangeSortMode: mode, fileHistory: fileHistory)
+        case .toggleSortDirection(let fileHistory):
+            historyWindowDidToggleSortDirection(controller, fileHistory: fileHistory)
+        case .groupFilter(let group): historyWindow(controller, didChangeGroupFilter: group)
+        case .deviceFilter(let device): historyWindow(controller, didChangeDeviceFilter: device)
+        case .disableDeletionConfirmation: historyWindowDidDisableDeletionConfirmation(controller)
+        case .captureHotkey(let active): hotkeys.setRemoteCapture(active)
+        case .preferences: showPreferences(nil)
+        case .savePreferences(let settings, let password):
+            historyProcess?.send(.preferencesSaved(applyPreferences(settings, passwordToSave: password)))
+        case .syncRules:
+            historyProcess?.send(.syncRules(SyncRulesPresentation(
+                deviceName: store.syncRulesDeviceName(), readOnly: store.syncRulesReadOnly(),
+                document: store.getSyncRules(), subscribedKeys: store.syncSubscribedChannelKeys()
+            )))
+        case .saveSyncRules(let document):
+            historyProcess?.send(.syncRulesSaved(store.setSyncRules(document)))
+        case .manual: openManual(nil)
+        case .updateCheck: checkForUpdates(nil)
+        case .projectPage: openProjectPage(nil)
+        case .diagnostics: showDiagnostics(nil)
+        case .secrets: showSecrets(nil)
+        case .secretsClosed:
+            remoteSecretsAuthorized = false
+            if let id = pendingRemoteSecretPaste, let secret = secretStore.entry(id: id),
+               let target = previousFrontmostProcessIdentifier {
+                restorePreviousFrontmostApplication {
+                    self.quickPaste(secret: secret, target: target)
+                }
+            }
+            pendingRemoteSecretPaste = nil
+        case .secretDetails(let id, let request):
+            let entry = remoteSecretsAuthorized ? secretStore.entry(id: id) : nil
+            historyProcess?.send(.secretDetails(entry, request: request))
+        case .saveSecret(let entry, let request):
+            saveRemoteSecret(request: request) { try secretStore.save(entry) }
+        case .deleteSecret(let id, let request):
+            saveRemoteSecret(request: request) { try secretStore.delete(id: id) }
+        case .quickPasteSecret(let id):
+            if remoteSecretsAuthorized { pendingRemoteSecretPaste = id }
+        case .versionHistory: openVersionHistory(nil)
+        case .contact: openContactPage(nil)
+        case .donate: openDonatePage(nil)
+        case .about: showAbout(nil)
+        case .toggleMonitoring: toggleMonitoring(nil)
+        case .settingsFolder: openSettingsFolder(nil)
+        case .quitClipman: quit(nil)
+        }
+        historyProcess?.updateConfiguration(HistoryConfiguration(settings: settings))
+    }
+
+    private func saveRemoteSecret(request: UUID, change: () throws -> Void) {
+        guard remoteSecretsAuthorized else {
+            historyProcess?.send(.secretResult([], error: "Open Secrets and unlock it again.", request: request))
+            return
+        }
+        do {
+            try change()
+            registerHotkeys()
+            historyProcess?.send(.secretResult(secretSummaries(), error: nil, request: request))
+        } catch {
+            historyProcess?.send(.secretResult(secretSummaries(), error: error.localizedDescription, request: request))
+        }
+    }
+
     private func refreshHistoryWindow() {
-        historyWindow.update(entries: sortedTextEntries())
-        historyWindow.update(fileEvents: sortedFileEvents())
+        let entries = sortedTextEntries()
+        let files = sortedFileEvents()
+        if let historyProcess, remoteHistoryVisible {
+            historyProcess.updateConfiguration(HistoryConfiguration(settings: settings))
+            historyProcess.updateEntries(entries)
+            historyProcess.updateFiles(files)
+            historyProcess.send(.status(historySteadyStatusText()))
+        } else {
+            historyWindow.update(entries: entries)
+            historyWindow.update(fileEvents: files)
+        }
     }
 
     private func supportedImportExportTypes() -> [UTType] {
@@ -2399,10 +2667,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                 refreshHistoryWindow()
             case .refused(let reason):
                 sounds.play(.skip)
-                controller.reportPasteStatus(reason)
+                reportHistoryStatus(on: controller, reason)
             case .failed:
                 sounds.play(.skip)
-                controller.reportPasteStatus("Quick Clip could not be saved.")
+                reportHistoryStatus(on: controller, "Quick Clip could not be saved.")
             }
         }
     }
@@ -2415,6 +2683,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func showInformationalAlert(title: String, message: String) {
+        if historyProcess?.isReady == true {
+            historyProcess?.send(.notice(title: title, message: message))
+            return
+        }
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
@@ -2423,6 +2695,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func configureHistoryQuickCopyState() {
+        historyProcess?.updateConfiguration(HistoryConfiguration(settings: settings))
         historyWindow?.configureQuickCopy(
             showHistoryHotkey: settings.showHistoryHotkey,
             toggleMonitoringHotkey: settings.toggleMonitoringHotkey,
@@ -2761,12 +3034,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 
     private func rememberPreviousFrontmostApplication() {
         guard let application = NSWorkspace.shared.frontmostApplication,
-              application.processIdentifier != NSRunningApplication.current.processIdentifier
+              application.processIdentifier != NSRunningApplication.current.processIdentifier,
+              application.bundleIdentifier != HistoryForeground.bundleIdentifier
         else { return }
         previousFrontmostProcessIdentifier = application.processIdentifier
     }
 
-    private func restorePreviousFrontmostApplication(pasteAfterActivation: Bool = false) {
+    private func restorePreviousFrontmostApplication(pasteAfterActivation: Bool = false, afterActivation: (() -> Void)? = nil) {
         guard let processIdentifier = previousFrontmostProcessIdentifier,
               let application = NSRunningApplication(processIdentifier: processIdentifier),
               !application.isTerminated
@@ -2779,7 +3053,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             self.activatePreviousApplication(
                 application,
                 pasteAfterActivation: pasteAfterActivation,
-                attemptsRemaining: 4
+                attemptsRemaining: 4,
+                afterActivation: afterActivation
             )
         }
     }
@@ -2787,7 +3062,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     private func activatePreviousApplication(
         _ application: NSRunningApplication,
         pasteAfterActivation: Bool,
-        attemptsRemaining: Int
+        attemptsRemaining: Int,
+        afterActivation: (() -> Void)?
     ) {
         guard !application.isTerminated else {
             if pasteAfterActivation {
@@ -2808,6 +3084,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
             let targetIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier
             if targetIsFrontmost && !NSApp.isActive {
+                afterActivation?()
                 if pasteAfterActivation {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
@@ -2821,7 +3098,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                 self.activatePreviousApplication(
                     application,
                     pasteAfterActivation: pasteAfterActivation,
-                    attemptsRemaining: attemptsRemaining - 1
+                    attemptsRemaining: attemptsRemaining - 1,
+                    afterActivation: afterActivation
                 )
             } else if pasteAfterActivation {
                 self.sounds.play(.skip)

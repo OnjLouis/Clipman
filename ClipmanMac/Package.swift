@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "ClipmanCore", targets: ["ClipmanCore"]),
-        .executable(name: "Clipman", targets: ["Clipman"])
+        .executable(name: "Clipman", targets: ["Clipman"]),
+        .executable(name: "ClipmanUnlock", targets: ["ClipmanUnlock"])
     ],
     dependencies: [],
     targets: [
@@ -39,6 +40,7 @@ let package = Package(
                 .linkedFramework("Security")
             ]
         ),
+        .executableTarget(name: "ClipmanUnlock", linkerSettings: [.linkedFramework("AppKit")]),
         .executableTarget(
             name: "ClipmanCodecSmoke",
             dependencies: [

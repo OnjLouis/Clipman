@@ -9,14 +9,37 @@ protocol SecretsWindowControllerDelegate: AnyObject {
 }
 
 @MainActor
+protocol SecretsWindowDataSource: AnyObject {
+    func entries() -> [SecretEntry]
+    func loadEntry(id: String, completion: @escaping (SecretEntry?) -> Void)
+    func saveEntry(_ entry: SecretEntry, completion: @escaping (Result<Void, Error>) -> Void)
+    func deleteEntry(id: String, completion: @escaping (Result<Void, Error>) -> Void)
+}
+
+extension SecretStore: SecretsWindowDataSource {
+    func loadEntry(id: String, completion: @escaping (SecretEntry?) -> Void) {
+        completion(entry(id: id))
+    }
+
+    func saveEntry(_ entry: SecretEntry, completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(Result { try save(entry) })
+    }
+
+    func deleteEntry(id: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(Result { try delete(id: id) })
+    }
+}
+
+@MainActor
 final class SecretsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     weak var secretsDelegate: SecretsWindowControllerDelegate?
 
-    private let store: SecretStore
+    private let store: any SecretsWindowDataSource
+    private var loadingEntry = false
     private let table = NSTableView()
     private var entries: [SecretEntry] = []
 
-    init(store: SecretStore) {
+    init(store: any SecretsWindowDataSource) {
         self.store = store
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 420),
@@ -141,9 +164,18 @@ final class SecretsWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     @objc private func editSelected(_ sender: Any?) {
-        guard var entry = selectedEntry() else { return }
-        guard edit(entry: &entry, isNew: false) else { return }
-        save(entry)
+        guard !loadingEntry, let id = selectedEntry()?.Id else { return }
+        loadingEntry = true
+        store.loadEntry(id: id) { [weak self] loaded in
+            guard let self else { return }
+            self.loadingEntry = false
+            guard self.window?.isVisible == true else { return }
+            guard var entry = loaded else {
+                self.refresh(selectID: nil)
+                return
+            }
+            if self.edit(entry: &entry, isNew: false) { self.save(entry) }
+        }
     }
 
     @objc private func deleteSelected(_ sender: Any?) {
@@ -154,22 +186,28 @@ final class SecretsWindowController: NSWindowController, NSTableViewDataSource, 
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do {
-            try store.delete(id: entry.Id)
-            secretsDelegate?.secretsWindowDidChangeSecrets(self)
-            refresh(selectID: nil)
-        } catch {
-            showError("Could not delete the selected secret.", error: error)
+        store.deleteEntry(id: entry.Id) { [weak self] result in
+            guard let self, self.window?.isVisible == true else { return }
+            switch result {
+            case .success:
+                self.secretsDelegate?.secretsWindowDidChangeSecrets(self)
+                self.refresh(selectID: nil)
+            case .failure(let error):
+                self.showError("Could not delete the selected secret.", error: error)
+            }
         }
     }
 
     private func save(_ entry: SecretEntry) {
-        do {
-            try store.save(entry)
-            secretsDelegate?.secretsWindowDidChangeSecrets(self)
-            refresh(selectID: entry.Id)
-        } catch {
-            showError("Could not save the secret.", error: error)
+        store.saveEntry(entry) { [weak self] result in
+            guard let self, self.window?.isVisible == true else { return }
+            switch result {
+            case .success:
+                self.secretsDelegate?.secretsWindowDidChangeSecrets(self)
+                self.refresh(selectID: entry.Id)
+            case .failure(let error):
+                self.showError("Could not save the secret.", error: error)
+            }
         }
     }
 
