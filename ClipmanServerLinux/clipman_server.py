@@ -68,6 +68,7 @@ MAX_WEB_BUNDLE_BYTES = 32 * 1024 * 1024
 WEB_BUNDLE = ""
 WEB_ASSETS = {
     "index.html": "text/html; charset=utf-8", "app.js": "text/javascript",
+    "handoff.js": "text/javascript",
     "pagination.js": "text/javascript", "links.js": "text/javascript",
     "purify.min.js": "text/javascript", "rich.js": "text/javascript",
     "worker.js": "text/javascript", "style.css": "text/css",

@@ -13,7 +13,7 @@ test('disconnect prevents delayed operations from restoring private content', {
   await page.route('http://127.0.0.1:41822/**', async route => {
     const name = new URL(route.request().url()).pathname.slice(1) || 'index.html';
     if (name === 'preview.json') return route.fulfill({json:{server:'https://example.com', key:'synthetic'}});
-    if (!['index.html','app.js','pagination.js','links.js','purify.min.js','rich.js','style.css'].includes(name)) return route.abort();
+    if (!['index.html','app.js','handoff.js','pagination.js','links.js','purify.min.js','rich.js','style.css'].includes(name)) return route.abort();
     const body = await fs.readFile(path.join(__dirname, '../ui', name));
     return route.fulfill({body, contentType:name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html'});
   });

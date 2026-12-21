@@ -62,3 +62,36 @@ func TestLinkClassificationMatchesDesktop(t *testing.T) {
 		}
 	}
 }
+
+func TestPageScopeProvidesFoldersDevicesAndTimeRange(t *testing.T) {
+	db := model.NewDatabase(1)
+	db.Entries = append(db.Entries,
+		model.Entry{ID: "work", Text: "draft", Name: "Draft", Group: "Work", SourceMachine: "BT Speak", Pinned: true, CreatedUnixMs: 10, Extra: map[string]json.RawMessage{"RichText": json.RawMessage(`null`)}},
+		model.Entry{ID: "home", Text: "list", Group: "Home", SourceMachine: "Laptop", CreatedUnixMs: 20, Extra: map[string]json.RawMessage{"RichText": json.RawMessage(`null`)}},
+		model.Entry{ID: "ungrouped", Text: "note", SourceMachine: "Phone", CreatedUnixMs: 30, Extra: map[string]json.RawMessage{"RichText": json.RawMessage(`null`)}},
+	)
+	s := &Session{state: &syncengine.ViewState{View: &db}}
+	all := s.PageForScope(0, Scope{Area: "all"})
+	if len(all.Folders) != 3 || all.Folders[0].Name != "Home" || all.Folders[1].Name != "Work" || all.Folders[2].Name != "" {
+		t.Fatalf("folders = %#v", all.Folders)
+	}
+	if len(all.Devices) != 3 || all.Pinned != 1 || all.Oldest != 10 || all.Newest != 30 {
+		t.Fatalf("summary = %#v", all)
+	}
+	work := s.PageForScope(0, Scope{Area: "all", Group: "Work", Device: "BT Speak", PinnedOnly: true})
+	if work.Total != 1 || len(work.Rows) != 1 || work.Rows[0].ID != "work" {
+		t.Fatalf("isolated work scope = %#v", work)
+	}
+	none := s.PageForScope(0, Scope{Area: "all", Group: "Work", Device: "Phone"})
+	if none.Total != 0 {
+		t.Fatalf("cross-filter isolation failed: %#v", none)
+	}
+	ungrouped := s.PageForScope(0, Scope{Area: "all", GroupUngrouped: true})
+	if ungrouped.Total != 1 || ungrouped.Rows[0].ID != "ungrouped" {
+		t.Fatalf("ungrouped scope = %#v", ungrouped)
+	}
+	unnamed := s.PageForScope(0, Scope{Area: "all", DeviceUnnamed: true})
+	if unnamed.Total != 0 {
+		t.Fatalf("unnamed-device scope = %#v", unnamed)
+	}
+}

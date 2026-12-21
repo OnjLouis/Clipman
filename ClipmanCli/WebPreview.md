@@ -4,6 +4,23 @@ Clipman Server 2.7.0 includes an opt-in HTTPS browser interface at `/web/`. See 
 
 The Go browser program runs the existing encrypted-container codec and channel-aware sync engine in a dedicated WebAssembly worker. Browser-native PBKDF2 uses exactly the existing database parameters; native CLI behavior is unchanged. Text, links and existing Rich Text can be displayed. Secrets, file history and templates are excluded. This does not expand the separate CLI agent's plain-text/link permissions.
 
+The page also derives a transient structured view model from the decrypted
+history: group folders, source-device folders, pinned counts, oldest/newest dates
+and rich-content flags. Users can isolate one folder, source device, or
+pinned-only scope and can target a group with Quick Clip. These scopes are
+presentation choices after decryption, not server-side authorization.
+
+Host applications can open the server page with `#handoff=return`. The fragment
+is browser-local, carries no credentials, and changes Copy controls to **Copy
+and return**. After a successful clipboard write, the page returns through
+browser history or gives a manual return-and-paste instruction. The existing
+selected-text fallback remains available when clipboard permission is denied.
+See [Handoff.md](cmd/clipman-web-preview/Handoff.md) for the cross-platform
+launcher contract. See
+[ClipKid-Proposal.md](cmd/clipman-web-preview/ClipKid-Proposal.md) for the BT
+Speak/BT Braille use case, naming rationale, real-time limitation, and richer
+history/folder model.
+
 The local helper binds only to `127.0.0.1`. Its relay forwards authentication and encrypted blobs to one fixed server. History passwords and decrypted content do not enter the helper. It rejects cross-origin requests, unexpected Host headers, redirects, plaintext uploads, unconditional writes, arbitrary paths and deletions. An optional private connection document can be supplied through stdin to prefill the server token; this does not supply the history password.
 
 Build the release assets with Python's `ClipmanServer/build_web.py --output <empty-external-folder> --go <go-executable> --server-output <new-external-script>`, from the repository root. Use patched Go 1.26.8 or newer. This builds `cmd/clipman-web` for WebAssembly and copies the matching Go runtime. The generated script embeds the versioned, hash-checked assets for compatibility with older updaters. Keep generated files outside source. The native `cmd/clipman-web-preview` helper remains available for isolated development; it is not needed by visiting devices and is not shipped as a separate CLI release.
@@ -20,6 +37,12 @@ Build the release assets with Python's `ClipmanServer/build_web.py --output <emp
    Enter inserts a new line. Control+Enter sends the clip; Command+Enter also works on Mac browsers. Held-key repeats are ignored, and normal required-field validation still applies.
 5. Add a clip in a regular client, then choose Refresh in the browser. There is no automatic polling.
 6. Choose Disconnect. Verify that the history and draft are gone. Closing the tab also terminates its worker. Five minutes without interaction disconnects automatically.
+7. Open the page with `#handoff=return`. Verify that plain, plain-fallback, and
+   formatted copy controls say **Copy and return**, and that a successful copy
+   either returns through browser history or gives an explicit manual return
+   instruction.
+8. Verify group and device folder counts, pinned-only isolation, historical
+   date bounds, rich-content display, and Quick Clip into a selected group.
 
 The optional `ui_test/links.browser.test.cjs` regression requires Playwright and the synthetic `TestBrowserFixture` helper. Set `CLIPMAN_PREVIEW_FIXTURE_URL` to that helper's address and optionally `CLIPMAN_TEST_BROWSER` to a Chromium executable. Without the fixture variable it explicitly skips; a skip is not browser coverage. It checks entry-first accessible link names, keyboard opening and retained history without contacting a real destination.
 

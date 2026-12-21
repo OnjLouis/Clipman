@@ -92,7 +92,7 @@ func TestBrowserSessionRoundTripAndConflict(t *testing.T) {
 	mu.Lock()
 	conflict = true
 	mu.Unlock()
-	if err := s.Add(ctx, "Browser quick clip", "Test name"); err != nil {
+	if err := s.AddInGroup(ctx, "Browser quick clip", "Test name", "BT Speak"); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -103,6 +103,15 @@ func TestBrowserSessionRoundTripAndConflict(t *testing.T) {
 	}
 	if len(saved.Entries) != 5 || len(saved.Deleted) != 1 || string(saved.Extra["FutureField"]) != `{"keep":true}` {
 		t.Fatalf("data lost: %#v", saved)
+	}
+	found := false
+	for _, entry := range saved.Entries {
+		if entry.Text == "Browser quick clip" && entry.Group == "BT Speak" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("browser quick clip group was not preserved")
 	}
 	if puts != 2 {
 		t.Fatalf("wanted conflict retry, got %d puts", puts)
