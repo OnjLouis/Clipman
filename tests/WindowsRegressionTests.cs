@@ -22,6 +22,11 @@ namespace Clipman.Tests
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.SequenceEqual(new[] { "--test-history-push" }))
+            {
+                Run("history push lets Escape close the window while saving", HistoryPushLetsEscapeCloseWhileSaving);
+                return failures == 0 ? 0 : 1;
+            }
             var probePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, SharedRestartProbeFile);
             if (File.Exists(probePath))
             {
@@ -104,6 +109,7 @@ namespace Clipman.Tests
             Run("unchanged history reloads keep native rows stable", UnchangedHistoryReloadsKeepNativeRowsStable);
             Run("deleting history rows preserves surviving native rows", DeletingHistoryRowsPreservesSurvivingNativeRows);
             Run("confirmed deletion returns before storage can finish", ConfirmedDeletionReturnsBeforeStorageCanFinish);
+            Run("history push lets Escape close the window while saving", HistoryPushLetsEscapeCloseWhileSaving);
             Run("history moves queue behind storage and keep keyboard selection", HistoryMovesQueueBehindStorage);
             Run("name and content copy formatting is deterministic", NameAndContentCopyFormattingIsDeterministic);
             Run("multiple-entry separators are configurable", MultipleEntrySeparatorsAreConfigurable);
@@ -3346,6 +3352,47 @@ namespace Clipman.Tests
             finally { Directory.Delete(directory, true); }
         }
 
+        private static void HistoryPushLetsEscapeCloseWhileSaving()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var path = Path.Combine(directory, "history.clipdb");
+                using (var store = new ClipStore(path))
+                {
+                    store.AddManualEntry("Push fixture", string.Empty, string.Empty, false, false, string.Empty, 100, 0);
+                    ClipEntry copied = null;
+                    using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>(),
+                        new AppSettings { DuplicateMode = "KeepBoth" }, entry => copied = entry))
+                    {
+                        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var list = (ListView)typeof(HistoryForm).GetField("list", instance).GetValue(form);
+                        var storageLock = typeof(ClipStore).GetField("sync", instance).GetValue(store);
+                        form.Show();
+                        list.Items[0].Selected = true;
+                        var original = (ClipEntry)list.Items[0].Tag;
+                        lock (storageLock)
+                        {
+                            var push = new KeyEventArgs(Keys.Control | Keys.P);
+                            typeof(HistoryForm).GetMethod("ListKeyDown", instance).Invoke(form, new object[] { list, push });
+                            Assert(push.Handled && copied == null && ClipDatabaseFile.Load(path).Entries.Count == 1,
+                                "Ctrl+P saved or copied synchronously while storage was busy.");
+                            var escape = new KeyEventArgs(Keys.Escape);
+                            typeof(HistoryForm).GetMethod("OnKeyDown", instance).Invoke(form, new object[] { escape });
+                            Assert(escape.Handled && !form.Visible, "Escape did not close History while the push was pending.");
+                        }
+                        Assert(WaitUntil(() => { Application.DoEvents(); return copied != null; }, 5000),
+                            "The completed push did not copy the originally selected entry.");
+                        var entries = ClipDatabaseFile.Load(path).Entries;
+                        Assert(!form.Visible && copied.Id == original.Id && entries.Count == 2 &&
+                            entries.Any(entry => entry.Id != original.Id && entry.Text == original.Text),
+                            "The push did not preserve Keep Both or it reopened History after Escape.");
+                    }
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
         private static void QuickPasteCanDeferBusyHistoryLookups()
         {
             var directory = NewRegressionDirectory();
@@ -3475,14 +3522,15 @@ namespace Clipman.Tests
         private static HistoryForm CreateTestHistoryForm(
             ClipStore store,
             Func<List<ClipboardEventSummary>> recentClipboardEvents,
-            AppSettings settings = null)
+            AppSettings settings = null,
+            Action<ClipEntry> copyEntry = null)
         {
             return new HistoryForm(
                 store,
                 settings ?? new AppSettings(),
                 () => { },
                 () => { },
-                entry => { },
+                copyEntry ?? (entry => { }),
                 entries => { },
                 (text, entries) => true,
                 () => { },

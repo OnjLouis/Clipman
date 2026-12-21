@@ -2794,8 +2794,13 @@ namespace Clipman
             return entry.IsTemplate ? TemplateResolver.Resolve(text) : text;
         }
 
-        private void PushSelectedToOtherMachines()
+        private async void PushSelectedToOtherMachines()
         {
+            if (pendingHistoryChange != null)
+            {
+                statusText.Text = "Finishing the previous history change.";
+                return;
+            }
             var selected = SelectedEntries();
             if (selected.Count == 0)
             {
@@ -2803,29 +2808,53 @@ namespace Clipman
                 return;
             }
 
-            var firstSelectedId = selected[0].Id;
+            var ids = selected.Select(entry => entry.Id).ToList();
             var keepDuplicateEntries = string.Equals(settings.DuplicateMode, "KeepBoth", StringComparison.OrdinalIgnoreCase);
-            var pushed = store.PushEntriesToOtherMachines(selected.Select(e => e.Id), keepDuplicateEntries);
+            var clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
+            statusText.Text = "Pushing selected clipboard entries…";
+            var push = Task.Run(() => store.PushEntriesToOtherMachines(ids, keepDuplicateEntries));
+            pendingHistoryChange = push;
+            int pushed;
+            try
+            {
+                pushed = await push;
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog("Clipman could not finish pushing the selected clipboard entries.", ex);
+                if (!IsDisposed) statusText.Text = "Could not finish pushing the selected entries.";
+                return;
+            }
+            finally
+            {
+                pendingHistoryChange = null;
+            }
+            if (IsDisposed) return;
+
             if (pushed == 0)
             {
                 statusText.Text = "No text entries were pushed.";
                 return;
             }
 
-            if (selected.Count == 1)
+            // A push that finishes after another copy must leave the newer clipboard alone.
+            var copyToClipboard = clipboardSequence == NativeMethods.GetClipboardSequenceNumber();
+            if (copyToClipboard)
             {
-                copyEntry(selected[0]);
-            }
-            else
-            {
-                copyEntries(selected);
+                if (selected.Count == 1) copyEntry(selected[0]);
+                else copyEntries(selected);
             }
 
-            Reload(firstSelectedId, -1);
-            FocusHistoryList();
+            var currentSelection = SelectedEntries().Select(entry => entry.Id).ToList();
+            Reload();
+            if (currentSelection.Count > 1) RestoreSelection(currentSelection);
             statusText.Text = pushed == 1
-                ? "Pushed selected entry to other devices and copied it to this clipboard."
-                : "Pushed " + pushed + " selected entries to other devices and copied them to this clipboard.";
+                ? "Pushed selected entry to other devices."
+                : "Pushed " + pushed + " selected entries to other devices.";
+            if (copyToClipboard)
+            {
+                statusText.Text += " Copied to this clipboard.";
+            }
         }
 
         private void CopyPinnedByPosition(int position)
