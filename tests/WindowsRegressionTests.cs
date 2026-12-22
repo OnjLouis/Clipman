@@ -22,6 +22,13 @@ namespace Clipman.Tests
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.SequenceEqual(new[] { "--test-history-writes" }))
+            {
+                Run("History transformations save in the background", HistoryTransformationsSaveInBackground);
+                Run("changing a group lets Escape close History before the save", ChangingGroupSavesInBackground);
+                Run("file history deletion lets Escape close History before the save", FileHistoryDeletionSavesInBackground);
+                return failures == 0 ? 0 : 1;
+            }
             if (args.SequenceEqual(new[] { "--test-history-push" }))
             {
                 Run("history push lets Escape close the window while saving", HistoryPushLetsEscapeCloseWhileSaving);
@@ -110,6 +117,10 @@ namespace Clipman.Tests
             Run("deleting history rows preserves surviving native rows", DeletingHistoryRowsPreservesSurvivingNativeRows);
             Run("confirmed deletion returns before storage can finish", ConfirmedDeletionReturnsBeforeStorageCanFinish);
             Run("history push lets Escape close the window while saving", HistoryPushLetsEscapeCloseWhileSaving);
+            Run("History transformations save in the background", HistoryTransformationsSaveInBackground);
+            Run("changing a group lets Escape close History before the save", ChangingGroupSavesInBackground);
+            Run("file history deletion lets Escape close History before the save", FileHistoryDeletionSavesInBackground);
+            Run("history writes keep their order after a failure", HistoryWritesKeepOrderAfterFailure);
             Run("history moves queue behind storage and keep keyboard selection", HistoryMovesQueueBehindStorage);
             Run("name and content copy formatting is deterministic", NameAndContentCopyFormattingIsDeterministic);
             Run("multiple-entry separators are configurable", MultipleEntrySeparatorsAreConfigurable);
@@ -721,7 +732,7 @@ namespace Clipman.Tests
         private static void PreferencesHaveContextHelp()
         {
             var forms = new Form[] {
-                new PreferencesForm(new AppSettings(), _ => {}, _ => {}, () => false),
+                new PreferencesForm(new AppSettings(), _ => System.Threading.Tasks.Task.FromResult(false), _ => {}, () => false),
                 new EntryPropertiesForm(new ClipEntry { Text = "test" }, false, "", QuickPasteModes.CopyOnly, false),
                 new EntryPropertiesForm(new ClipEntry { Text = "test" }, false, "", QuickPasteModes.CopyOnly, false, true),
                 new SecretEditorForm(new SecretEntry(), true),
@@ -857,7 +868,8 @@ namespace Clipman.Tests
                     var saved = Application.OpenForms.OfType<EntryPropertiesForm>().Single();
                     saved.Controls.OfType<TextBox>().Single(control => control.Multiline).Text = "Save this draft";
                     saved.AcceptButton.PerformClick();
-                    Assert(saved.IsDisposed && completed == 2, "Save did not end the draft exactly once.");
+                    Assert(WaitUntil(() => { Application.DoEvents(); return saved.IsDisposed && completed == 2; }, 5000),
+                        "The background save did not end the draft exactly once.");
                     Assert(store.GetEntries().Single().Text == "Save this draft", "Save did not persist exactly the submitted draft.");
                     Assert(!history.RestoreQuickClip(), "A completed draft remained available for restoration.");
                 }
@@ -3393,6 +3405,149 @@ namespace Clipman.Tests
             finally { Directory.Delete(directory, true); }
         }
 
+        private static void HistoryTransformationsSaveInBackground()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var path = Path.Combine(directory, "history.clipdb");
+                using (var store = new ClipStore(path))
+                using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>()))
+                {
+                    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var original = store.AddText("https://example.com/?utm_source=test", "KeepBoth", 100, 0);
+                    var list = (ListView)typeof(HistoryForm).GetField("list", instance).GetValue(form);
+                    var storageLock = typeof(ClipStore).GetField("sync", instance).GetValue(store);
+                    form.Reload();
+                    form.Show();
+                    list.Items[0].Selected = true;
+                    lock (storageLock)
+                    {
+                        var cleanup = new KeyEventArgs(Keys.Control | Keys.Shift | Keys.R);
+                        typeof(HistoryForm).GetMethod("ListKeyDown", instance).Invoke(form, new object[] { list, cleanup });
+                        Assert(cleanup.Handled && ClipDatabaseFile.Load(path).Entries.Single().Text == original.Text,
+                            "Remove URL tracking saved on the History UI thread.");
+                        var escape = new KeyEventArgs(Keys.Escape);
+                        typeof(HistoryForm).GetMethod("OnKeyDown", instance).Invoke(form, new object[] { escape });
+                        Assert(escape.Handled && !form.Visible, "Escape could not close History before the transform saved.");
+                    }
+                    var pending = form.PendingHistoryChange;
+                    Assert(WaitUntil(() => { Application.DoEvents(); return pending.IsCompleted; }, 5000),
+                        "The transformation worker did not finish.");
+                    pending.GetAwaiter().GetResult();
+                    Application.DoEvents();
+                    Assert(ClipDatabaseFile.Load(path).Entries.Single().Text == "https://example.com/", "The transformed URL was not saved.");
+                    Assert(!form.Visible, "A completed transformation reopened History.");
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void ChangingGroupSavesInBackground()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var path = Path.Combine(directory, "history.clipdb");
+                using (var store = new ClipStore(path))
+                using (var form = CreateTestHistoryForm(store, () => new List<ClipboardEventSummary>()))
+                using (var submit = new System.Windows.Forms.Timer { Interval = 25 })
+                {
+                    const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                    store.AddText("Entry to group", "KeepBoth", 100, 0);
+                    var list = (ListView)typeof(HistoryForm).GetField("list", instance).GetValue(form);
+                    var storageLock = typeof(ClipStore).GetField("sync", instance).GetValue(store);
+                    form.Reload();
+                    form.Show();
+                    list.Items[0].Selected = true;
+                    submit.Tick += (sender, args) =>
+                    {
+                        var prompt = Application.OpenForms.OfType<GroupPromptForm>().FirstOrDefault();
+                        if (prompt == null) return;
+                        submit.Stop();
+                        prompt.Controls.OfType<TextBox>().Single().Text = "Work";
+                        prompt.AcceptButton.PerformClick();
+                    };
+                    lock (storageLock)
+                    {
+                        submit.Start();
+                        typeof(HistoryForm).GetMethod("GroupSelectedEntries", instance).Invoke(form, null);
+                        Assert(!submit.Enabled && string.IsNullOrEmpty(ClipDatabaseFile.Load(path).Entries.Single().Group),
+                            "The group change saved on the History UI thread.");
+                        var escape = new KeyEventArgs(Keys.Escape);
+                        typeof(HistoryForm).GetMethod("OnKeyDown", instance).Invoke(form, new object[] { escape });
+                        Assert(escape.Handled && !form.Visible, "Escape did not close History before the group change saved.");
+                    }
+                    var pending = form.PendingHistoryChange;
+                    Assert(WaitUntil(() => { Application.DoEvents(); return pending.IsCompleted; }, 5000),
+                        "The group change worker did not finish.");
+                    pending.GetAwaiter().GetResult();
+                    Application.DoEvents();
+                    Assert(ClipDatabaseFile.Load(path).Entries.Single().Group == "Work" && !form.Visible,
+                        "The new group was not saved or History was reopened.");
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void FileHistoryDeletionSavesInBackground()
+        {
+            var directory = NewRegressionDirectory();
+            try
+            {
+                var path = Path.Combine(directory, "files.clipdb");
+                using (var fileStore = new FileClipboardEventStore(path, () => string.Empty))
+                using (var store = new ClipStore(Path.Combine(directory, "history.clipdb")))
+                {
+                    var eventEntry = fileStore.Add(new ClipboardEventSummary
+                    {
+                        CapturedAt = DateTime.Now,
+                        Operation = "Copy",
+                        Files = new List<string> { Path.Combine(directory, "fixture.txt") },
+                        FileCount = 1
+                    });
+                    using (var form = CreateTestHistoryForm(store, fileStore.GetEvents,
+                        new AppSettings { ConfirmDeletions = false }, deleteFileEvents: fileStore.DeleteMany))
+                    {
+                        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var list = (ListView)typeof(HistoryForm).GetField("fileEventsList", instance).GetValue(form);
+                        var storageLock = typeof(FileClipboardEventStore).GetField("sync", instance).GetValue(fileStore);
+                        form.SelectHistoryTabForOpen(HistoryTabs.Files);
+                        form.Show();
+                        list.Items[0].Selected = true;
+                        lock (storageLock)
+                        {
+                            var delete = new KeyEventArgs(Keys.Delete);
+                            typeof(HistoryForm).GetMethod("FileEventsListKeyDown", instance).Invoke(form, new object[] { list, delete });
+                            Assert(delete.Handled && fileStore.GetEvents().Any(entry => entry.Id == eventEntry.Id),
+                                "File history deletion saved on the UI thread.");
+                            var escape = new KeyEventArgs(Keys.Escape);
+                            typeof(HistoryForm).GetMethod("OnKeyDown", instance).Invoke(form, new object[] { escape });
+                            Assert(escape.Handled && !form.Visible, "Escape did not close File History before the deletion saved.");
+                        }
+                        var pending = form.PendingHistoryChange;
+                        Assert(WaitUntil(() => { Application.DoEvents(); return pending.IsCompleted; }, 5000),
+                            "The file history worker did not finish.");
+                        pending.GetAwaiter().GetResult();
+                        Application.DoEvents();
+                        Assert(fileStore.GetEvents().Count == 0 && !form.Visible, "The deletion was lost or reopened File History.");
+                    }
+                }
+            }
+            finally { Directory.Delete(directory, true); }
+        }
+
+        private static void HistoryWritesKeepOrderAfterFailure()
+        {
+            var queue = new HistoryWriteQueue();
+            var order = new List<int>();
+            var first = queue.Enqueue<int>(() => { order.Add(1); throw new InvalidOperationException("Expected test failure."); });
+            var second = queue.Enqueue(() => { order.Add(2); return true; });
+            Assert(queue.Drain().Wait(5000), "A failed write prevented later work from completing.");
+            Assert(first.Exception != null && second.GetAwaiter().GetResult() && order.SequenceEqual(new[] { 1, 2 }),
+                "The history worker did not preserve submission order.");
+        }
+
         private static void QuickPasteCanDeferBusyHistoryLookups()
         {
             var directory = NewRegressionDirectory();
@@ -3523,7 +3678,8 @@ namespace Clipman.Tests
             ClipStore store,
             Func<List<ClipboardEventSummary>> recentClipboardEvents,
             AppSettings settings = null,
-            Action<ClipEntry> copyEntry = null)
+            Action<ClipEntry> copyEntry = null,
+            Func<List<string>, int> deleteFileEvents = null)
         {
             return new HistoryForm(
                 store,
@@ -3536,12 +3692,12 @@ namespace Clipman.Tests
                 () => { },
                 () => { },
                 recentClipboardEvents,
-                ids => 0,
+                deleteFileEvents ?? (ids => 0),
                 () => 0,
                 () => 0,
                 id => false,
                 (ids, offset) => { },
-                () => true,
+                () => () => true,
                 () => { },
                 () => { },
                 () => { },

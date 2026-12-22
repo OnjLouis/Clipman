@@ -68,6 +68,21 @@ namespace Clipman
             }
         }
 
+        internal bool TryGetEvents(string sortMode, bool descending, out List<ClipboardEventSummary> events)
+        {
+            events = null;
+            if (!System.Threading.Monitor.TryEnter(sync)) return false;
+            try
+            {
+                events = GetEvents(sortMode, descending);
+                return true;
+            }
+            finally
+            {
+                System.Threading.Monitor.Exit(sync);
+            }
+        }
+
         public bool Contains(ClipboardEventSummary summary)
         {
             if (summary == null || summary.Files == null || summary.Files.Count == 0) return false;

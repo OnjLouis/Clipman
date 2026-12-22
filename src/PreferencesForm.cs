@@ -4,13 +4,14 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
+using System.Threading.Tasks;
 
 namespace Clipman
 {
     internal sealed class PreferencesForm : Form
     {
         private readonly AppSettings settings;
-        private readonly Action<AppSettings> applySettings;
+        private readonly Func<AppSettings, Task> applySettings;
         private readonly Func<bool> openSyncRules;
         private readonly TextBox showHotkey;
         private readonly TextBox toggleHotkey;
@@ -69,8 +70,12 @@ namespace Clipman
         private readonly ComboBox sensitiveDataMode;
         private readonly CheckedListBox sensitiveDataPresets;
         private bool loading;
+        private bool applying;
+        private bool applyAgain;
+        private bool closeAfterApply;
+        private bool readyToClose;
 
-        public PreferencesForm(AppSettings current, Action<AppSettings> applySettings, Action<string> copySensitiveText, Func<bool> openSyncRules)
+        public PreferencesForm(AppSettings current, Func<AppSettings, Task> applySettings, Action<string> copySensitiveText, Func<bool> openSyncRules)
         {
             this.applySettings = applySettings;
             this.copySensitiveText = copySensitiveText;
@@ -513,9 +518,14 @@ namespace Clipman
             sensitiveDataPresets.ItemCheck += (s, e) => BeginInvoke(new Action(ApplyNow));
         }
 
-        private void ApplyNow()
+        private async void ApplyNow()
         {
             if (loading) return;
+            if (applying)
+            {
+                applyAgain = true;
+                return;
+            }
 
             HotkeyDefinition parsed;
             if (!HotkeyDefinition.TryParse(showHotkey.Text, out parsed) ||
@@ -618,29 +628,52 @@ namespace Clipman
             if (applySettings != null)
             {
                 var focused = ActiveControl;
+                var snapshot = CloneSettings(settings);
+                snapshot.PlainDatabasePassword = settings.PlainDatabasePassword;
+                snapshot.PasswordClearRequested = settings.PasswordClearRequested;
+                applying = true;
                 try
                 {
-                    applySettings(settings);
+                    await applySettings(snapshot);
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(
-                        this,
-                        "Clipman could not save these preferences. The previous settings are still active.\r\n\r\n" + ex.Message,
-                        "Clipman Preferences",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
+                    closeAfterApply = false;
+                    applyAgain = false;
+                    if (!IsDisposed)
+                        MessageBox.Show(this, "Clipman could not finish applying these preferences.\r\n\r\n" + ex.Message,
+                            "Clipman Preferences", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
-                passwordClearRequested = false;
-                settings.PasswordClearRequested = false;
+                finally
+                {
+                    applying = false;
+                }
+                if (IsDisposed) return;
+                if (!applyAgain)
+                {
+                    passwordClearRequested = false;
+                    settings.PasswordClearRequested = false;
+                    settings.ProtectedDatabasePassword = snapshot.ProtectedDatabasePassword;
+                }
                 BeginInvoke(new Action(() =>
                 {
                     if (IsDisposed) return;
-                    Activate();
+                    if (applyAgain)
+                    {
+                        applyAgain = false;
+                        ApplyNow();
+                        return;
+                    }
+                    if (closeAfterApply)
+                    {
+                        readyToClose = true;
+                        Close();
+                        return;
+                    }
                     if (focused != null && !focused.IsDisposed)
                     {
-                        focused.Focus();
+                        if (ContainsFocus && ActiveControl == focused) focused.Focus();
                     }
                 }));
             }
@@ -700,6 +733,11 @@ namespace Clipman
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (readyToClose || e.CloseReason != CloseReason.UserClosing)
+            {
+                base.OnFormClosing(e);
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(databasePath.Text) && string.IsNullOrEmpty(DatabasePathFromFolderOrFile(databasePath.Text)))
             {
                 MessageBox.Show(this, "Enter a valid Clipman data folder, or use Browse to select it.",
@@ -722,6 +760,12 @@ namespace Clipman
             }
 
             ApplyNow();
+            if (applying)
+            {
+                closeAfterApply = true;
+                e.Cancel = true;
+                return;
+            }
             base.OnFormClosing(e);
         }
 

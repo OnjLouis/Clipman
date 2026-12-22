@@ -16,6 +16,7 @@ namespace Clipman
     internal sealed class HistoryForm : Form
     {
         private readonly ClipStore store;
+        private readonly HistoryWriteQueue writes;
         private readonly AppSettings settings;
         private readonly Action saveSettings;
         private readonly Action refreshHotkeys;
@@ -30,7 +31,7 @@ namespace Clipman
         private readonly Func<int> removeUnavailableRecentClipboardEvents;
         private readonly Func<string, bool> toggleRecentClipboardEventPinned;
         private readonly Action<List<string>, int> moveRecentClipboardEvents;
-        private readonly Func<bool> clearTextHistory;
+        private readonly Func<Func<bool>> prepareClearTextHistory;
         private readonly Action showPreferences;
         private readonly Action showSecrets;
         private readonly Action toggleActive;
@@ -52,6 +53,10 @@ namespace Clipman
         private readonly StatusStrip status;
         private readonly ToolStripStatusLabel statusText;
         private readonly Timer statusResetTimer;
+        private readonly Timer deferredReloadTimer;
+        private List<string> historyGroups = new List<string>();
+        private List<string> historyDevices = new List<string>();
+        private bool changingStorage;
         private readonly ContextMenuStrip historyContextMenu;
         private readonly ContextMenuStrip fileEventsContextMenu;
         private ToolStripMenuItem preferencesMenuItem;
@@ -133,9 +138,10 @@ namespace Clipman
             }
         }
 
-        public HistoryForm(ClipStore store, AppSettings settings, Action saveSettings, Action refreshHotkeys, Action<ClipEntry> copyEntry, Action<List<ClipEntry>> copyEntries, Func<string, List<ClipEntry>, bool> copyPlainText, Action pasteIntoPreviousApplication, Action saveCurrentClipboard, Func<List<ClipboardEventSummary>> recentClipboardEvents, Func<List<string>, int> deleteRecentClipboardEvents, Func<int> clearRecentClipboardEvents, Func<int> removeUnavailableRecentClipboardEvents, Func<string, bool> toggleRecentClipboardEventPinned, Action<List<string>, int> moveRecentClipboardEvents, Func<bool> clearTextHistory, Action showPreferences, Action showSecrets, Action toggleActive, Action exitApp, Action playSkipSound, Func<string> diagnosticsText, Func<string> steadyStatusText)
+        public HistoryForm(ClipStore store, AppSettings settings, Action saveSettings, Action refreshHotkeys, Action<ClipEntry> copyEntry, Action<List<ClipEntry>> copyEntries, Func<string, List<ClipEntry>, bool> copyPlainText, Action pasteIntoPreviousApplication, Action saveCurrentClipboard, Func<List<ClipboardEventSummary>> recentClipboardEvents, Func<List<string>, int> deleteRecentClipboardEvents, Func<int> clearRecentClipboardEvents, Func<int> removeUnavailableRecentClipboardEvents, Func<string, bool> toggleRecentClipboardEventPinned, Action<List<string>, int> moveRecentClipboardEvents, Func<Func<bool>> prepareClearTextHistory, Action showPreferences, Action showSecrets, Action toggleActive, Action exitApp, Action playSkipSound, Func<string> diagnosticsText, Func<string> steadyStatusText, HistoryWriteQueue writes = null)
         {
             this.store = store;
+            this.writes = writes ?? new HistoryWriteQueue();
             this.settings = settings;
             this.saveSettings = saveSettings;
             this.refreshHotkeys = refreshHotkeys;
@@ -150,7 +156,7 @@ namespace Clipman
             this.removeUnavailableRecentClipboardEvents = removeUnavailableRecentClipboardEvents;
             this.toggleRecentClipboardEventPinned = toggleRecentClipboardEventPinned;
             this.moveRecentClipboardEvents = moveRecentClipboardEvents;
-            this.clearTextHistory = clearTextHistory;
+            this.prepareClearTextHistory = prepareClearTextHistory;
             this.showPreferences = showPreferences;
             this.showSecrets = showSecrets;
             this.toggleActive = toggleActive;
@@ -311,6 +317,12 @@ namespace Clipman
             statusText = new ToolStripStatusLabel("Ready");
             statusResetTimer = new Timer { Interval = 8000 };
             statusResetTimer.Tick += (s, e) => ShowSteadyStatus();
+            deferredReloadTimer = new Timer { Interval = 200 };
+            deferredReloadTimer.Tick += (s, e) =>
+            {
+                deferredReloadTimer.Stop();
+                Reload();
+            };
             statusText.TextChanged += (s, e) =>
             {
                 if (settingSteadyStatus) return;
@@ -365,7 +377,7 @@ namespace Clipman
 
         public void RefreshFileClipboardEvents()
         {
-            if (pendingMove != null && pendingMove.Tab == HistoryTabs.Files) return;
+            if (pendingHistoryChange != null) return;
             RefreshFileClipboardEvents(-1);
         }
 
@@ -589,7 +601,16 @@ namespace Clipman
 
         private void Reload(string preferredSelectedId, int preferredIndex, bool keepReorderedRows = false)
         {
+            if (pendingHistoryChange != null || changingStorage) return;
             Interlocked.Exchange(ref storeReloadPending, 0);
+            var activeGroupFilter = IsDeviceFilterActive() ? "All" : settings.GroupFilter;
+            List<ClipEntry> sourceEntries;
+            if (!store.TryRead(() => store.GetEntries(settings.SortMode, activeGroupFilter, settings.SortDescending), out sourceEntries))
+            {
+                deferredReloadTimer.Start();
+                return;
+            }
+            deferredReloadTimer.Stop();
             UpdateMenuHotkeys();
             RefreshGroupFilterItems();
             RefreshFileClipboardEvents();
@@ -597,8 +618,7 @@ namespace Clipman
             var selectedId = !string.IsNullOrEmpty(preferredSelectedId)
                 ? preferredSelectedId
                 : selectedEntry == null ? null : selectedEntry.Id;
-            var activeGroupFilter = IsDeviceFilterActive() ? "All" : settings.GroupFilter;
-            entries = TextEntriesForActiveTab(store.GetEntries(settings.SortMode, activeGroupFilter, settings.SortDescending));
+            entries = TextEntriesForActiveTab(sourceEntries);
             if (IsDeviceFilterActive() && !string.Equals(settings.DeviceFilter, "All", StringComparison.CurrentCultureIgnoreCase))
             {
                 entries = entries
@@ -738,6 +758,7 @@ namespace Clipman
         protected override void Dispose(bool disposing)
         {
             if (disposing && statusResetTimer != null) statusResetTimer.Dispose();
+            if (disposing && deferredReloadTimer != null) deferredReloadTimer.Dispose();
             base.Dispose(disposing);
         }
 
@@ -938,7 +959,7 @@ namespace Clipman
                 };
                 groupMenuItem.DropDownItems.Add(item);
             }
-            var devices = store.GetDevices();
+            var devices = HistoryDevices();
             if (devices.Count > 0)
             {
                 groupMenuItem.DropDownItems.Add("-");
@@ -1980,8 +2001,22 @@ namespace Clipman
         private List<string> GroupFilterItems()
         {
             var groups = new List<string> { "All", "Pinned", "Named", "Ungrouped" };
-            groups.AddRange(store.GetGroups().Where(g => !groups.Contains(g, StringComparer.CurrentCultureIgnoreCase)));
+            groups.AddRange(HistoryGroups().Where(g => !groups.Contains(g, StringComparer.CurrentCultureIgnoreCase)));
             return groups;
+        }
+
+        private List<string> HistoryGroups()
+        {
+            List<string> groups;
+            if (store.TryRead(store.GetGroups, out groups)) historyGroups = groups;
+            return historyGroups;
+        }
+
+        private List<string> HistoryDevices()
+        {
+            List<string> devices;
+            if (store.TryRead(store.GetDevices, out devices)) historyDevices = devices;
+            return historyDevices;
         }
 
         private List<HistoryFilterChoice> HistoryFilterItems()
@@ -1991,7 +2026,7 @@ namespace Clipman
             {
                 choices.Add(new HistoryFilterChoice("Group", group, group));
             }
-            var devices = store.GetDevices();
+            var devices = HistoryDevices();
             if (devices.Count > 0)
             {
                 choices.Add(new HistoryFilterChoice("Divider", string.Empty, "Devices"));
@@ -2361,6 +2396,7 @@ namespace Clipman
 
         private void DeleteSelectedFileClipboardEvent()
         {
+            if (!CanStartHistoryWrite()) return;
             if (fileEventsList == null || fileEventsList.SelectedItems.Count == 0) return;
             var preferredIndex = fileEventsList.SelectedItems[0].Index;
             var requested = SelectedFileClipboardEvents();
@@ -2379,16 +2415,14 @@ namespace Clipman
                 statusText.Text = "Deletion cancelled.";
                 return;
             }
-            var removed = deleteRecentClipboardEvents == null ? 0 : deleteRecentClipboardEvents(ids);
-            RefreshFileClipboardEvents(preferredIndex);
-            if (removed == 0 && requested.Count > 0)
+            RunHistoryWrite(() => deleteRecentClipboardEvents == null ? 0 : deleteRecentClipboardEvents(ids),
+                "Deleting file history events…", "Could not delete file history events.", removed =>
             {
-                statusText.Text = "Pinned file-history events are protected. Unpin before deleting.";
-            }
-            else
-            {
-                statusText.Text = removed == 1 ? "Deleted one file history event." : "Deleted " + removed + " file history events.";
-            }
+                RefreshFileClipboardEvents(preferredIndex);
+                statusText.Text = removed == 0 && requested.Count > 0
+                    ? "Pinned file-history events are protected. Unpin before deleting."
+                    : removed == 1 ? "Deleted one file history event." : "Deleted " + removed + " file history events.";
+            });
         }
 
         private void ToggleSelectedFileClipboardEventPinned()
@@ -2396,19 +2430,23 @@ namespace Clipman
             var selected = SelectedFileClipboardEvents();
             if (selected.Count == 0) return;
             var selectedIds = selected.Select(e => e.Id).ToList();
-            var pinned = false;
-            foreach (var item in selected)
+            RunHistoryWrite(() =>
             {
+                var pinned = false;
                 if (toggleRecentClipboardEventPinned != null)
                 {
-                    pinned = toggleRecentClipboardEventPinned(item.Id);
+                    foreach (var id in selectedIds) pinned = toggleRecentClipboardEventPinned(id);
                 }
-            }
-            RefreshFileClipboardEvents();
-            RestoreFileEventSelection(selectedIds);
-            statusText.Text = selected.Count == 1
-                ? (pinned ? "Pinned selected file-history event." : "Unpinned selected file-history event.")
-                : "Toggled pinned state for " + selected.Count + " file-history events.";
+                return pinned;
+            }, "Changing file history pins…", "Could not change file history pins.", pinned =>
+            {
+                var current = SelectedFileClipboardEvents().Select(entry => entry.Id).ToList();
+                RefreshFileClipboardEvents();
+                if (current.Count > 1) RestoreFileEventSelection(current);
+                statusText.Text = selectedIds.Count == 1
+                    ? (pinned ? "Pinned selected file-history event." : "Unpinned selected file-history event.")
+                    : "Toggled pinned state for " + selectedIds.Count + " file-history events.";
+            });
         }
 
         private void MoveSelectedActiveTab(int direction)
@@ -2438,6 +2476,7 @@ namespace Clipman
 
         private void ClearFileClipboardHistory()
         {
+            if (!CanStartHistoryWrite()) return;
             if (MessageBox.Show(
                 this,
                 "Clear file history?\r\n\r\nThis removes remembered file and non-text clipboard events from this computer. It does not delete any files from disk.",
@@ -2449,24 +2488,36 @@ namespace Clipman
                 return;
             }
 
-            var removed = clearRecentClipboardEvents == null ? 0 : clearRecentClipboardEvents();
-            RefreshFileClipboardEvents(0);
-            statusText.Text = removed == 1 ? "Cleared one normal file history event. Pinned events were kept." : "Cleared " + removed + " normal file history events. Pinned events were kept.";
+            RunHistoryWrite(() => clearRecentClipboardEvents == null ? 0 : clearRecentClipboardEvents(),
+                "Clearing file history…", "Could not clear file history.", removed =>
+                {
+                    RefreshFileClipboardEvents(0);
+                    statusText.Text = removed == 1 ? "Cleared one normal file history event. Pinned events were kept." : "Cleared " + removed + " normal file history events. Pinned events were kept.";
+                });
         }
 
         private void RemoveUnavailableFileClipboardEvents()
         {
-            var removed = removeUnavailableRecentClipboardEvents == null ? 0 : removeUnavailableRecentClipboardEvents();
-            RefreshFileClipboardEvents();
-            statusText.Text = removed == 1 ? "Removed one unavailable unpinned file-history event." : "Removed " + removed + " unavailable unpinned file-history events.";
+            RunHistoryWrite(() => removeUnavailableRecentClipboardEvents == null ? 0 : removeUnavailableRecentClipboardEvents(),
+                "Checking file history…", "Could not remove unavailable files from history.", removed =>
+                {
+                    RefreshFileClipboardEvents();
+                    statusText.Text = removed == 1 ? "Removed one unavailable unpinned file-history event." : "Removed " + removed + " unavailable unpinned file-history events.";
+                });
         }
 
         private void ClearTextClipboardHistory()
         {
-            if (clearTextHistory == null) return;
-            if (!clearTextHistory()) return;
-            Reload(null, 0);
-            statusText.Text = "Cleared text clipboard history.";
+            if (!CanStartHistoryWrite() || prepareClearTextHistory == null) return;
+            var clearHistory = prepareClearTextHistory();
+            if (clearHistory == null) return;
+            RunHistoryWrite(clearHistory, "Clearing text clipboard history…", "Could not clear text clipboard history.", cleared =>
+            {
+                Reload(null, 0);
+                statusText.Text = cleared
+                    ? "Cleared text clipboard history."
+                    : "Clipman could not finish saving or syncing the clear. Reconnect your storage and check history before trying again.";
+            });
         }
 
         private ClipboardEventSummary SelectedFileClipboardEvent()
@@ -2796,11 +2847,7 @@ namespace Clipman
 
         private async void PushSelectedToOtherMachines()
         {
-            if (pendingHistoryChange != null)
-            {
-                statusText.Text = "Finishing the previous history change.";
-                return;
-            }
+            if (!CanStartHistoryWrite()) return;
             var selected = SelectedEntries();
             if (selected.Count == 0)
             {
@@ -2811,23 +2858,17 @@ namespace Clipman
             var ids = selected.Select(entry => entry.Id).ToList();
             var keepDuplicateEntries = string.Equals(settings.DuplicateMode, "KeepBoth", StringComparison.OrdinalIgnoreCase);
             var clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
-            statusText.Text = "Pushing selected clipboard entries…";
-            var push = Task.Run(() => store.PushEntriesToOtherMachines(ids, keepDuplicateEntries));
-            pendingHistoryChange = push;
             int pushed;
             try
             {
-                pushed = await push;
+                pushed = await SaveHistoryWriteAsync(() => store.PushEntriesToOtherMachines(ids, keepDuplicateEntries),
+                    "Pushing selected clipboard entries…");
             }
             catch (Exception ex)
             {
                 Program.WriteRuntimeLog("Clipman could not finish pushing the selected clipboard entries.", ex);
                 if (!IsDisposed) statusText.Text = "Could not finish pushing the selected entries.";
                 return;
-            }
-            finally
-            {
-                pendingHistoryChange = null;
             }
             if (IsDisposed) return;
 
@@ -2884,11 +2925,7 @@ namespace Clipman
 
         private async void DeleteSelected()
         {
-            if (pendingHistoryChange != null)
-            {
-                statusText.Text = "Finishing the previous history change.";
-                return;
-            }
+            if (!CanStartHistoryWrite()) return;
             if (list.SelectedItems.Count == 0) return;
             var selectedEntries = SelectedEntries();
             var preferredIndex = list.SelectedItems.Cast<ListViewItem>()
@@ -2914,23 +2951,16 @@ namespace Clipman
                 return;
             }
             SaveListPositionIndex(preferredIndex);
-            statusText.Text = "Deleting selected clipboard entries…";
-            var deletion = Task.Run(() => store.DeleteMany(ids));
-            pendingHistoryChange = deletion;
             int removed;
             try
             {
-                removed = await deletion;
+                removed = await SaveHistoryWriteAsync(() => store.DeleteMany(ids), "Deleting selected clipboard entries…");
             }
             catch (Exception ex)
             {
                 ReportDeletionFailure(ex);
                 if (!IsDisposed) statusText.Text = "Could not finish deleting the selected entries.";
                 return;
-            }
-            finally
-            {
-                pendingHistoryChange = null;
             }
             if (IsDisposed) return;
             Reload(null, preferredIndex);
@@ -2955,8 +2985,60 @@ namespace Clipman
             Program.WriteRuntimeLog("Clipman could not finish deleting the selected clipboard entries.", ex);
         }
 
+        private bool CanStartHistoryWrite()
+        {
+            if (changingStorage)
+            {
+                statusText.Text = "Clipman is changing history storage.";
+                return false;
+            }
+            if (pendingHistoryChange == null) return true;
+            statusText.Text = "Finishing the previous history change.";
+            return false;
+        }
+
+        internal Task PendingHistoryChange { get { return pendingHistoryChange ?? Task.FromResult(false); } }
+
+        internal void SetStorageChanging(bool changing)
+        {
+            changingStorage = changing;
+            if (changing) statusText.Text = "Changing history storage…";
+            else Reload();
+        }
+
+        private async Task<T> SaveHistoryWriteAsync<T>(Func<T> save, string progress)
+        {
+            statusText.Text = progress;
+            var work = writes.Enqueue(save);
+            pendingHistoryChange = work;
+            try
+            {
+                return await work;
+            }
+            finally
+            {
+                pendingHistoryChange = null;
+            }
+        }
+
+        private async void RunHistoryWrite<T>(Func<T> save, string progress, string failure, Action<T> completed)
+        {
+            if (!CanStartHistoryWrite()) return;
+            try
+            {
+                var result = await SaveHistoryWriteAsync(save, progress);
+                if (!IsDisposed) completed(result);
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog(failure, ex);
+                if (!IsDisposed) statusText.Text = failure;
+            }
+        }
+
         private void CutSelected()
         {
+            if (!CanStartHistoryWrite()) return;
             var selected = SelectedEntries();
             if (selected.Count == 0) return;
             var preferredIndex = list.SelectedItems.Cast<ListViewItem>()
@@ -2975,9 +3057,12 @@ namespace Clipman
                 return;
             }
             SaveListPositionIndex(preferredIndex);
-            store.DeleteMany(ids);
-            Reload(null, preferredIndex);
-            statusText.Text = "Cut " + ids.Count + " unpinned clipboard entry or entries.";
+            RunHistoryWrite(() => store.DeleteMany(ids), "Cutting selected clipboard entries…",
+                "Could not finish cutting selected entries.", removed =>
+                {
+                    Reload(null, preferredIndex);
+                    statusText.Text = "Cut " + removed + " unpinned clipboard entry or entries.";
+                });
         }
 
         private bool ConfirmDeletion(string message)
@@ -2995,6 +3080,7 @@ namespace Clipman
 
         private void PasteAfterSelected()
         {
+            if (!CanStartHistoryWrite()) return;
             if (IsRichTextHistoryTabActive() && TryPasteImageFileAfterSelected()) return;
 
             var clipmanEntries = GetClipmanEntriesFromClipboard();
@@ -3030,18 +3116,22 @@ namespace Clipman
             var afterId = selected == null ? null : selected.Id;
             var insertAtNormalStart = IsNormalEntriesSeparatorSelected();
             var visibleOrder = entries.Select(e => e.Id).ToList();
-            store.SetManualOrder(visibleOrder);
+            var removeDuplicates = settings.RemoveDuplicates;
             settings.SortMode = "Manual";
             saveSettings();
-            var inserted = insertAtNormalStart
-                ? store.InsertEntriesAtNormalStart(clipmanEntries, settings.RemoveDuplicates)
-                : store.InsertEntriesAfter(clipmanEntries, afterId, settings.RemoveDuplicates);
-            Reload();
-            if (inserted.Count > 0)
+            var tab = CurrentHistoryTab();
+            RunHistoryWrite(() =>
             {
-                RestoreSelection(inserted.Select(e => e.Id).ToList());
-            }
-            statusText.Text = inserted.Count == 1 ? "Pasted clipboard text into history." : "Pasted " + inserted.Count + " clipboard entries into history.";
+                store.SetManualOrder(visibleOrder);
+                return insertAtNormalStart
+                    ? store.InsertEntriesAtNormalStart(clipmanEntries, removeDuplicates)
+                    : store.InsertEntriesAfter(clipmanEntries, afterId, removeDuplicates);
+            }, "Pasting clipboard text into history…", "Could not paste clipboard text into history.", inserted =>
+            {
+                Reload();
+                if (tab == CurrentHistoryTab() && inserted.Count > 0) RestoreSelection(inserted.Select(e => e.Id).ToList());
+                statusText.Text = inserted.Count == 1 ? "Pasted clipboard text into history." : "Pasted " + inserted.Count + " clipboard entries into history.";
+            });
         }
 
         private bool TryPasteImageFileAfterSelected()
@@ -3070,56 +3160,53 @@ namespace Clipman
             var selected = SelectedEntry();
             var afterId = selected == null ? null : selected.Id;
             var insertAtNormalStart = IsNormalEntriesSeparatorSelected();
-            store.SetManualOrder(entries.Select(e => e.Id).ToList());
+            var visibleOrder = entries.Select(e => e.Id).ToList();
+            var sourceMachine = settings.DeviceName ?? string.Empty;
+            var removeDuplicates = settings.RemoveDuplicates;
+            var tab = CurrentHistoryTab();
             settings.SortMode = "Manual";
             saveSettings();
-            statusText.Text = "Adding copied image file to Rich Text history...";
-
-            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            RunHistoryWrite(() =>
             {
                 var capture = RichImageData.CaptureFromFile(path);
-                if (IsDisposed || !IsHandleCreated) return;
-                try
+                if (capture == null) return Tuple.Create<List<ClipEntry>, string>(null,
+                    "The copied file could not be read as a supported PNG or JPEG image.");
+                if (store.EmbeddedImageByteCount() + capture.ImageBytes > RichImageData.MaximumDatabaseImageBytes)
                 {
-                    BeginInvoke(new Action(() => CompleteImageFilePaste(capture, afterId, insertAtNormalStart)));
+                    return Tuple.Create<List<ClipEntry>, string>(null,
+                        "The Rich Text image limit is full. Remove an image entry before adding another.");
                 }
-                catch (InvalidOperationException) { }
+                var now = TimeUtil.NowUnixMs();
+                var source = new ClipEntry
+                {
+                    Text = capture.Text,
+                    SourceMachine = sourceMachine,
+                    CreatedUnixMs = now,
+                    LastUsedUnixMs = now,
+                    ModifiedUnixMs = now,
+                    RichText = capture.RichText,
+                    RichTextUpdatedUnixMs = now
+                };
+                store.SetManualOrder(visibleOrder);
+                var inserted = insertAtNormalStart
+                    ? store.InsertEntriesAtNormalStart(new[] { source }, removeDuplicates)
+                    : store.InsertEntriesAfter(new[] { source }, afterId, removeDuplicates);
+                return Tuple.Create(inserted, (string)null);
+            }, "Adding copied image file to Rich Text history…", "Could not add the copied image file.", result =>
+            {
+                if (result.Item2 != null)
+                {
+                    statusText.Text = result.Item2;
+                    return;
+                }
+                var inserted = result.Item1;
+                Reload();
+                if (tab == CurrentHistoryTab() && inserted.Count > 0) RestoreSelection(inserted.Select(e => e.Id).ToList());
+                statusText.Text = inserted.Count == 0
+                    ? "The copied image was not added to Rich Text history."
+                    : "Pasted copied image file into Rich Text history.";
             });
             return true;
-        }
-
-        private void CompleteImageFilePaste(RichImageCapture capture, string afterId, bool insertAtNormalStart)
-        {
-            if (capture == null)
-            {
-                statusText.Text = "The copied file could not be read as a supported PNG or JPEG image.";
-                return;
-            }
-            if (store.EmbeddedImageByteCount() + capture.ImageBytes > RichImageData.MaximumDatabaseImageBytes)
-            {
-                statusText.Text = "The Rich Text image limit is full. Remove an image entry before adding another.";
-                return;
-            }
-
-            var now = TimeUtil.NowUnixMs();
-            var source = new ClipEntry
-            {
-                Text = capture.Text,
-                SourceMachine = settings.DeviceName ?? string.Empty,
-                CreatedUnixMs = now,
-                LastUsedUnixMs = now,
-                ModifiedUnixMs = now,
-                RichText = capture.RichText,
-                RichTextUpdatedUnixMs = now
-            };
-            var inserted = insertAtNormalStart
-                ? store.InsertEntriesAtNormalStart(new[] { source }, settings.RemoveDuplicates)
-                : store.InsertEntriesAfter(new[] { source }, afterId, settings.RemoveDuplicates);
-            Reload();
-            if (inserted.Count > 0) RestoreSelection(inserted.Select(entry => entry.Id).ToList());
-            statusText.Text = inserted.Count == 0
-                ? "The copied image was not added to Rich Text history."
-                : "Pasted copied image file into Rich Text history.";
         }
 
         private List<ClipEntry> GetClipmanEntriesFromClipboard()
@@ -3146,35 +3233,45 @@ namespace Clipman
         {
             var selected = SelectedEntries();
             if (selected.Count == 0) return;
-            var pinned = false;
-            foreach (var entry in selected)
+            var ids = selected.Select(entry => entry.Id).ToList();
+            RunHistoryWrite(() =>
             {
-                pinned = store.TogglePinned(entry.Id);
-            }
-            Reload();
-            statusText.Text = selected.Count == 1
-                ? (pinned ? "Pinned selected entry." : "Unpinned selected entry.")
-                : "Toggled pinned state for " + selected.Count + " entries.";
+                var pinned = false;
+                foreach (var id in ids) pinned = store.TogglePinned(id);
+                return pinned;
+            }, "Changing pinned state…", "Could not change pinned state.", pinned =>
+            {
+                Reload();
+                statusText.Text = ids.Count == 1
+                    ? (pinned ? "Pinned selected entry." : "Unpinned selected entry.")
+                    : "Toggled pinned state for " + ids.Count + " entries.";
+            });
         }
 
         private void GroupSelectedEntries()
         {
+            if (!CanStartHistoryWrite()) return;
             var selected = SelectedEntries();
             if (selected.Count == 0) return;
             var initial = selected.Select(e => e.Group ?? string.Empty).Distinct(StringComparer.CurrentCultureIgnoreCase).Count() == 1
                 ? selected[0].Group
                 : string.Empty;
-            using (var dialog = new GroupPromptForm(initial, store.GetGroups()))
+            using (var dialog = new GroupPromptForm(initial, HistoryGroups()))
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 var selectedIds = selected.Select(e => e.Id).ToList();
-                store.SetGroup(selectedIds, dialog.Value);
-                RefreshGroupFilterItems();
-                Reload();
-                RestoreSelection(selectedIds);
-                statusText.Text = string.IsNullOrWhiteSpace(dialog.Value)
+                var group = dialog.Value;
+                var status = string.IsNullOrWhiteSpace(group)
                     ? "Removed selected entry or entries from their group."
                     : "Grouped selected entry or entries.";
+                RunHistoryWrite(() => { store.SetGroup(selectedIds, group); return status; },
+                    "Changing group…", "Could not change the group.", message =>
+                    {
+                        var current = SelectedEntries().Select(entry => entry.Id).ToList();
+                        Reload();
+                        if (current.Count > 1) RestoreSelection(current);
+                        statusText.Text = message;
+                    });
             }
         }
 
@@ -3185,6 +3282,7 @@ namespace Clipman
 
         private void ShowEntryProperties(bool forceQuickCopyTarget)
         {
+            if (!CanStartHistoryWrite()) return;
             var selected = SelectedEntries();
             if (selected.Count == 0) return;
             if (selected.Count > 1)
@@ -3215,9 +3313,12 @@ namespace Clipman
                             statusText.Text = "Delete cancelled.";
                             return;
                         }
-                        store.Delete(entry.Id);
-                        Reload(null, preferredIndex);
-                        statusText.Text = "Deleted selected clipboard entry.";
+                        RunHistoryWrite(() => store.DeleteMany(new[] { entry.Id }),
+                            "Deleting selected clipboard entry…", "Could not delete the selected entry.", removed =>
+                            {
+                                Reload(null, preferredIndex);
+                                statusText.Text = removed == 1 ? "Deleted selected clipboard entry." : "The selected entry could not be deleted.";
+                            });
                     }
                     else
                     {
@@ -3231,27 +3332,34 @@ namespace Clipman
                     return;
                 }
 
-                store.SetNameAndText(entry.Id, dialog.EntryName, dialog.EntryText);
-                store.SetGroup(new[] { entry.Id }, dialog.EntryGroup);
-                store.SetPinned(entry.Id, dialog.EntryPinned);
-                store.SetTemplate(entry.Id, dialog.EntryIsTemplate);
-                if (dialog.EntryIsQuickCopyTarget)
-                {
-                    SetQuickCopyHotkeyForEntry(entry.Id, dialog.EntryQuickCopyHotkey, dialog.EntryQuickPasteMode);
-                }
-                else
-                {
-                    RemoveQuickCopyHotkeyForEntry(entry.Id);
-                }
-                if (saveSettings != null) saveSettings();
-                if (QuickCopyAssignmentChanged(wasQuickCopyTarget, existingQuickCopyHotkey, existingQuickPasteMode, dialog.EntryIsQuickCopyTarget, dialog.EntryQuickCopyHotkey, dialog.EntryQuickPasteMode) &&
-                    refreshHotkeys != null)
-                {
-                    refreshHotkeys();
-                }
-                RefreshGroupFilterItems();
-                Reload(entry.Id, -1);
-                statusText.Text = "Updated clipboard entry properties.";
+                var name = dialog.EntryName;
+                var text = dialog.EntryText;
+                var group = dialog.EntryGroup;
+                var pinned = dialog.EntryPinned;
+                var template = dialog.EntryIsTemplate;
+                var quickCopy = dialog.EntryIsQuickCopyTarget;
+                var hotkey = dialog.EntryQuickCopyHotkey;
+                var pasteMode = dialog.EntryQuickPasteMode;
+                RunHistoryWrite(() => store.SetEntryProperties(entry.Id, name, text, group, pinned, template),
+                    "Saving entry properties…", "Could not save entry properties.", saved =>
+                    {
+                        if (!saved)
+                        {
+                            Reload();
+                            statusText.Text = "The clipboard entry was already removed.";
+                            return;
+                        }
+                        if (quickCopy) SetQuickCopyHotkeyForEntry(entry.Id, hotkey, pasteMode);
+                        else RemoveQuickCopyHotkeyForEntry(entry.Id);
+                        if (saveSettings != null) saveSettings();
+                        if (QuickCopyAssignmentChanged(wasQuickCopyTarget, existingQuickCopyHotkey, existingQuickPasteMode, quickCopy, hotkey, pasteMode) &&
+                            refreshHotkeys != null)
+                        {
+                            refreshHotkeys();
+                        }
+                        Reload();
+                        statusText.Text = "Updated clipboard entry properties.";
+                    });
             }
         }
 
@@ -3359,33 +3467,23 @@ namespace Clipman
             var selected = SelectedEntries();
             if (selected.Count == 0 || transform == null) return;
             var selectedIds = selected.Select(e => e.Id).ToList();
-            var transformed = new List<string>();
-            foreach (var entry in selected)
-            {
-                try
+            var clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
+            var separator = MultipleEntrySeparator.Resolve(settings.MultipleEntrySeparatorMode, settings.MultipleEntryCustomSeparator);
+            RunHistoryWrite(() => store.TransformEntries(selectedIds, transform), "Updating selected entries…",
+                "Could not update the selected entries.", transformed =>
                 {
-                    var text = transform(entry.Text ?? string.Empty) ?? string.Empty;
-                    store.ReplaceText(entry.Id, text);
-                    store.MarkUsed(entry.Id);
-                    transformed.Add(text);
-                }
-                catch
-                {
-                }
-            }
-            Reload();
-            RestoreSelection(selectedIds);
-            if (transformed.Count > 0)
-            {
-                Clipboard.SetText(
-                    string.Join(MultipleEntrySeparator.Resolve(settings.MultipleEntrySeparatorMode, settings.MultipleEntryCustomSeparator), transformed),
-                    TextDataFormat.UnicodeText);
-                statusText.Text = statusMessage + " Copied transformed text to the clipboard.";
-            }
-            else
-            {
-                statusText.Text = statusMessage;
-            }
+                    var current = SelectedEntries().Select(entry => entry.Id).ToList();
+                    Reload();
+                    if (current.Count > 1) RestoreSelection(current);
+                    if (transformed.Count == 0)
+                    {
+                        statusText.Text = "No selected entries could be transformed.";
+                        return;
+                    }
+                    var copied = clipboardSequence == NativeMethods.GetClipboardSequenceNumber() &&
+                        copyPlainText(string.Join(separator, transformed), null);
+                    statusText.Text = statusMessage + (copied ? " Copied transformed text to the clipboard." : string.Empty);
+                });
         }
 
         private void MoveSelected(int direction)
@@ -3404,6 +3502,11 @@ namespace Clipman
 
         private async void MoveHistorySelection(List<string> selectedIds, bool pinned, int direction, bool files)
         {
+            if (changingStorage)
+            {
+                CanStartHistoryWrite();
+                return;
+            }
             var tab = CurrentHistoryTab();
             if (pendingHistoryChange != null)
             {
@@ -3432,7 +3535,7 @@ namespace Clipman
             pendingMove = move;
             var visibleOrder = files ? null : entries.Where(entry => entry.Pinned == pinned).Select(entry => entry.Id).ToList();
             statusText.Text = "Moving selected entries…";
-            var work = Task.Run(() =>
+            var work = writes.Enqueue(() =>
             {
                 var moved = false;
                 int[] steps;
@@ -3620,8 +3723,9 @@ namespace Clipman
             Process.Start(new ProcessStartInfo { FileName = uri.AbsoluteUri, UseShellExecute = true });
         }
 
-        private void UseWebsiteTitleAsName()
+        private async void UseWebsiteTitleAsName()
         {
+            if (!CanStartHistoryWrite()) return;
             var selected = SelectedEntries();
             if (selected.Count != 1)
             {
@@ -3668,47 +3772,33 @@ namespace Clipman
             statusText.Text = "Reading the website title from " + uri.Host + ".";
             var entryId = entry.Id;
             var originalText = entry.Text ?? string.Empty;
-            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            var databasePath = store.DatabasePath;
+            try
             {
-                var result = LinkTitleFetcher.Fetch(uri, true);
-                if (IsDisposed || !IsHandleCreated) return;
-                BeginInvoke(new Action(() =>
+                var result = await Task.Run(() => LinkTitleFetcher.Fetch(uri, true));
+                if (IsDisposed || changingStorage) return;
+                var message = await writes.Enqueue(() =>
                 {
-                    linkTitleFetches.Remove(entryId);
                     var current = store.GetEntryById(entryId);
-                    if (current == null)
-                    {
-                        playSkipSound();
-                        statusText.Text = "The link was removed before its website title arrived.";
-                        return;
-                    }
-                    if (!string.IsNullOrWhiteSpace(current.Name))
-                    {
-                        playSkipSound();
-                        statusText.Text = "The link was named while its website title was being retrieved, so Clipman kept that name.";
-                        return;
-                    }
-                    if (!string.Equals(current.Text ?? string.Empty, originalText, StringComparison.Ordinal))
-                    {
-                        playSkipSound();
-                        statusText.Text = "The link changed while its website title was being retrieved, so Clipman did not apply the old title.";
-                        return;
-                    }
-                    if (!result.Success)
-                    {
-                        ApplyWebsiteTitleFallback(entryId, originalText, uri, result.Error);
-                        return;
-                    }
-                    if (!store.TrySetNameIfUnchanged(entryId, originalText, result.Title))
-                    {
-                        playSkipSound();
-                        statusText.Text = "The link changed while its website title was being retrieved, so Clipman did not apply the old title.";
-                        return;
-                    }
-                    Reload(entryId, -1);
-                    statusText.Text = "Used the website title as the link name.";
-                }));
-            });
+                    if (current == null) return "The link was removed before its website title arrived.";
+                    if (!string.IsNullOrWhiteSpace(current.Name)) return "The link already has a name. Clipman kept that name.";
+                    var title = result.Success ? result.Title : LinkPresentation.OfflineLabel(uri).Trim();
+                    if (string.IsNullOrEmpty(title)) return result.Error;
+                    if (!store.TrySetNameIfUnchanged(entryId, originalText, title, databasePath))
+                        return "The link changed while its website title was being retrieved.";
+                    return result.Success ? "Used the website title as the link name." : "Website title unavailable; used " + title + " as the link name.";
+                });
+                if (!IsDisposed) statusText.Text = message;
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog("Could not apply a website title.", ex);
+                if (!IsDisposed) statusText.Text = "Could not save a name for the link.";
+            }
+            finally
+            {
+                linkTitleFetches.Remove(entryId);
+            }
         }
 
         private void ApplyWebsiteTitleFallback(string entryId, string expectedText, Uri uri, string failureReason)
@@ -3720,14 +3810,15 @@ namespace Clipman
                 statusText.Text = failureReason;
                 return;
             }
-            if (!store.TrySetNameIfUnchanged(entryId, expectedText, fallbackName))
-            {
-                playSkipSound();
-                statusText.Text = "The link changed before its address label could be saved as the name.";
-                return;
-            }
-            Reload(entryId, -1);
-            statusText.Text = "Website title unavailable; used " + fallbackName + " as the link name.";
+            RunHistoryWrite(() => store.TrySetNameIfUnchanged(entryId, expectedText, fallbackName),
+                "Saving a name for the link…", "Could not save a name for the link.", saved =>
+                {
+                    Reload();
+                    if (!saved) playSkipSound();
+                    statusText.Text = saved
+                        ? "Website title unavailable; used " + fallbackName + " as the link name."
+                        : "The link changed before its address label could be saved as the name.";
+                });
         }
 
         private static List<KeyValuePair<string, string>> ClipboardEntryDetails(ClipEntry entry)
@@ -3842,59 +3933,70 @@ namespace Clipman
 
         private void Import(bool replace)
         {
+            if (!CanStartHistoryWrite()) return;
             using (var dialog = new OpenFileDialog())
             {
                 dialog.Title = replace ? "Import and replace clipboard database" : "Import clipboard entries";
                 dialog.Filter = "Supported clipboard databases and text files|*.clipdb;*.json;*.txt;*.db;*.sqlite;*.sqlite3|All files|*.*";
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                if (!ImportSelectedFile(dialog.FileName, replace)) return;
+                ImportSelectedFile(dialog.FileName, replace);
             }
         }
 
-        private bool ImportSelectedFile(string fileName, bool replace)
+        private async void ImportSelectedFile(string fileName, bool replace)
         {
-            try
+            if (!CanStartHistoryWrite()) return;
+            string password = null;
+            while (!IsDisposed)
             {
-                store.ImportFromFile(fileName, replace);
-                Reload();
-                statusText.Text = replace ? "Imported replacement clipboard database." : "Imported clipboard entries.";
-                return true;
-            }
-            catch (DatabasePasswordRequiredException)
-            {
-                var password = PasswordPromptForm.Ask(
-                    "Clipman import password",
-                    "The selected Clipman import file is encrypted. Enter its history password.");
-                if (string.IsNullOrEmpty(password))
-                {
-                    statusText.Text = "Import cancelled. The selected file needs a history password.";
-                    return false;
-                }
-
                 try
                 {
-                    store.ImportFromFile(fileName, replace, password);
-                    Reload();
-                    statusText.Text = replace ? "Imported replacement clipboard database." : "Imported clipboard entries.";
-                    return true;
+                    await SaveHistoryWriteAsync(() =>
+                    {
+                        store.ImportFromFile(fileName, replace, password);
+                        return true;
+                    }, "Importing clipboard entries…");
+                    if (!IsDisposed)
+                    {
+                        Reload();
+                        statusText.Text = replace ? "Imported replacement clipboard database." : "Imported clipboard entries.";
+                    }
+                    return;
                 }
                 catch (DatabasePasswordRequiredException ex)
                 {
-                    MessageBox.Show(this, ex.Message, "Clipman import", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    statusText.Text = "Import failed. The history password did not unlock the selected file.";
-                    return false;
+                    if (IsDisposed) return;
+                    if (password != null)
+                    {
+                        MessageBox.Show(this, ex.Message, "Clipman import", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        statusText.Text = "Import failed. The history password did not unlock the selected file.";
+                        return;
+                    }
+                    password = PasswordPromptForm.Ask("Clipman import password",
+                        "The selected Clipman import file is encrypted. Enter its history password.");
+                    if (string.IsNullOrEmpty(password))
+                    {
+                        statusText.Text = "Import cancelled. The selected file needs a history password.";
+                        return;
+                    }
+                    if (!CanStartHistoryWrite()) return;
                 }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "Clipman could not import the selected file.\r\n\r\n" + ex.Message, "Clipman import", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                statusText.Text = "Import failed.";
-                return false;
+                catch (Exception ex)
+                {
+                    if (!IsDisposed)
+                    {
+                        MessageBox.Show(this, "Clipman could not import the selected file.\r\n\r\n" + ex.Message,
+                            "Clipman import", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        statusText.Text = "Import failed.";
+                    }
+                    return;
+                }
             }
         }
 
         private void Export()
         {
+            if (!CanStartHistoryWrite()) return;
             using (var dialog = new SaveFileDialog())
             {
                 dialog.Title = "Export clipboard database";
@@ -3902,11 +4004,12 @@ namespace Clipman
                 dialog.FileName = "clipman-export.clipdb";
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
-                if (Path.GetExtension(dialog.FileName).Equals(".txt", StringComparison.OrdinalIgnoreCase))
-                {
-                    File.WriteAllText(dialog.FileName, string.Join("\r\n---\r\n", entries.Select(e => e.Text)), System.Text.Encoding.UTF8);
-                }
-                else if (Path.GetExtension(dialog.FileName).Equals(".clipdb", StringComparison.OrdinalIgnoreCase))
+                var path = dialog.FileName;
+                var extension = Path.GetExtension(path);
+                var textEntries = extension.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                    ? entries.Select(entry => entry.Text).ToList() : null;
+                var password = string.Empty;
+                if (extension.Equals(".clipdb", StringComparison.OrdinalIgnoreCase))
                 {
                     bool useCurrentPassword;
                     string exportPassword;
@@ -3915,14 +4018,18 @@ namespace Clipman
                         statusText.Text = "Export cancelled.";
                         return;
                     }
-                    store.ExportToFile(dialog.FileName, useCurrentPassword ? null : exportPassword);
+                    password = useCurrentPassword ? null : exportPassword;
                 }
-                else
+                RunHistoryWrite(() =>
                 {
-                    store.ExportToFile(dialog.FileName, string.Empty);
-                }
-
-                statusText.Text = "Exported clipboard entries.";
+                    if (textEntries == null) store.ExportToFile(path, password);
+                    else File.WriteAllText(path, string.Join("\r\n---\r\n", textEntries), System.Text.Encoding.UTF8);
+                    return "Exported clipboard entries.";
+                }, "Exporting clipboard entries…", "Could not export clipboard entries.", message =>
+                {
+                    Reload();
+                    statusText.Text = message;
+                });
             }
         }
 
@@ -4293,36 +4400,60 @@ namespace Clipman
             quickClipForm = dialog;
             // A modal WinForms message loop treats hiding its dialog as completion.
             // Keep this editor modeless so a hidden draft has an independent lifetime.
-            dialog.FormClosing += (sender, args) =>
+            var saving = false;
+            dialog.FormClosing += async (sender, args) =>
             {
+                if (saving)
+                {
+                    args.Cancel = true;
+                    return;
+                }
                 if (dialog.DialogResult != DialogResult.OK) return;
+                args.Cancel = true;
+                dialog.DialogResult = DialogResult.None;
+                if (!CanStartHistoryWrite()) return;
+                var text = dialog.EntryText;
+                var name = dialog.EntryName;
+                var group = dialog.EntryGroup;
+                var pinned = dialog.EntryPinned;
+                var template = dialog.EntryIsTemplate;
+                var duplicateMode = settings.DuplicateMode;
+                var maxEntries = settings.MaxHistoryEntries;
+                var maxDays = settings.MaxHistoryDays;
+                saving = true;
+                dialog.Enabled = false;
                 try
                 {
-                    var entry = store.AddManualEntry(
-                        dialog.EntryText,
-                        dialog.EntryName,
-                        dialog.EntryGroup,
-                        dialog.EntryPinned,
-                        dialog.EntryIsTemplate,
-                        settings.DuplicateMode,
-                        settings.MaxHistoryEntries,
-                        settings.MaxHistoryDays);
+                    var entry = await SaveHistoryWriteAsync(() =>
+                        store.AddManualEntry(text, name, group, pinned, template, duplicateMode, maxEntries, maxDays),
+                        "Saving Quick Clip…");
+                    await Task.Yield();
+                    if (IsDisposed || dialog.IsDisposed) return;
                     if (entry == null)
                     {
                         statusText.Text = "Quick Clip was not saved because it contains no text.";
                         playSkipSound();
-                        return;
                     }
-                    RefreshGroupFilterItems();
-                    Reload(entry.Id, -1);
-                    statusText.Text = "Quick Clip saved.";
+                    else
+                    {
+                        Reload(entry.Id, -1);
+                        statusText.Text = "Quick Clip saved.";
+                    }
+                    saving = false;
+                    dialog.Close();
                 }
                 catch (Exception ex)
                 {
-                    args.Cancel = true;
-                    dialog.DialogResult = DialogResult.None;
-                    MessageBox.Show(dialog, "Clipman could not save this Quick Clip. Your draft is still open.\r\n\r\n" + ex.Message,
-                        "Clipman Quick Clip", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    if (!dialog.IsDisposed)
+                    {
+                        dialog.Enabled = true;
+                        MessageBox.Show(dialog, "Clipman could not save this Quick Clip. Your draft is still open.\r\n\r\n" + ex.Message,
+                            "Clipman Quick Clip", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                }
+                finally
+                {
+                    saving = false;
                 }
             };
             dialog.FormClosed += (sender, args) =>

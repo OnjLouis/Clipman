@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Clipman
@@ -12,6 +13,7 @@ namespace Clipman
     internal sealed class SyncRulesForm : Form
     {
         private readonly ClipStore store;
+        private readonly HistoryWriteQueue writes;
         private readonly string deviceName;
         private readonly bool readOnly;
         private readonly SyncRulesDocument document;
@@ -26,12 +28,24 @@ namespace Clipman
         private readonly Button editSubscriptionsButton;
         private readonly Button okButton;
         private readonly Button cancelButton;
+        private bool saving;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (saving && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                return;
+            }
+            base.OnFormClosing(e);
+        }
 
         public bool Applied { get; private set; }
 
-        public SyncRulesForm(ClipStore store, string deviceName)
+        public SyncRulesForm(ClipStore store, string deviceName, HistoryWriteQueue writes = null)
         {
             this.store = store;
+            this.writes = writes ?? new HistoryWriteQueue();
             this.deviceName = (deviceName ?? string.Empty).Trim();
             readOnly = store.SyncRulesReadOnly();
             document = store.GetSyncRules() ?? new SyncRulesDocument();
@@ -256,8 +270,9 @@ namespace Clipman
             }
         }
 
-        private void AcceptChanges()
+        private async void AcceptChanges()
         {
+            if (saving) return;
             if (readOnly)
             {
                 DialogResult = DialogResult.Cancel;
@@ -266,9 +281,30 @@ namespace Clipman
             }
 
             document.Enabled = enabledBox.Checked;
-            var error = store.SetSyncRules(document);
+            saving = true;
+            enabledBox.Enabled = channelsList.Enabled = devicesList.Enabled =
+                addChannelButton.Enabled = editChannelButton.Enabled = removeChannelButton.Enabled =
+                editSubscriptionsButton.Enabled = okButton.Enabled = cancelButton.Enabled = false;
+            string error;
+            try
+            {
+                error = await writes.Enqueue(() => store.SetSyncRules(document));
+            }
+            catch (Exception ex)
+            {
+                Program.WriteRuntimeLog("Clipman could not save sync rules.", ex);
+                error = "Could not save the sync rules.";
+            }
+            finally
+            {
+                saving = false;
+            }
+            if (IsDisposed) return;
             if (error != null)
             {
+                enabledBox.Enabled = channelsList.Enabled = devicesList.Enabled = okButton.Enabled = cancelButton.Enabled = true;
+                RefreshChannelsList();
+                RefreshDevicesList();
                 MessageBox.Show(this, error, "Clipman Sync Rules", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }

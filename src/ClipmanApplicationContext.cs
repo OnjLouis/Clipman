@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Clipman
@@ -86,6 +87,13 @@ namespace Clipman
         private string lastReceivedHistoryTab = HistoryTabs.Text;
         private bool receivedHistoryTabPending;
         private int storageRetryInProgress;
+        private readonly HistoryWriteQueue historyWrites = new HistoryWriteQueue();
+        private bool changingStorage;
+        private bool retryClipboardAfterStorageChange;
+        private bool saveClipboardAfterStorageChange;
+        private bool exitAfterStorageChange;
+        private List<ClipboardEventSummary> displayedFileEvents = new List<ClipboardEventSummary>();
+        private string steadyHistoryStatus = "Ready.";
 
         private sealed class AutomaticWebsiteTitleRequest
         {
@@ -212,7 +220,7 @@ namespace Clipman
             var created = false;
             if (historyForm == null || historyForm.IsDisposed)
             {
-                historyForm = new HistoryForm(store, settings, SaveSettings, RegisterHotkeys, CopyEntryToClipboard, CopyEntriesToClipboard, CopyPlainTextToClipboard, PasteClipboardIntoPreviousApplication, SaveCurrentClipboardToHistory, GetRecentClipboardEvents, DeleteRecentClipboardEvents, ClearRecentClipboardEvents, RemoveUnavailableRecentClipboardEvents, ToggleRecentClipboardEventPinned, MoveRecentClipboardEvents, ClearTextHistory, ShowPreferences, ShowSecrets, ToggleActive, ExitThread, () => sounds.Skip(settings.SoundsEnabled), BuildDiagnosticsText, HistorySteadyStatusText);
+                historyForm = new HistoryForm(store, settings, SaveSettings, RegisterHotkeys, CopyEntryToClipboard, CopyEntriesToClipboard, CopyPlainTextToClipboard, PasteClipboardIntoPreviousApplication, SaveCurrentClipboardToHistory, GetRecentClipboardEvents, DeleteRecentClipboardEvents, ClearRecentClipboardEvents, RemoveUnavailableRecentClipboardEvents, ToggleRecentClipboardEventPinned, MoveRecentClipboardEvents, PrepareClearTextHistory, ShowPreferences, ShowSecrets, ToggleActive, ExitThread, () => sounds.Skip(settings.SoundsEnabled), BuildDiagnosticsText, HistorySteadyStatusText, historyWrites);
                 created = true;
             }
 
@@ -326,7 +334,8 @@ namespace Clipman
         /// </summary>
         private bool OpenSyncRulesEditor()
         {
-            using (var form = new SyncRulesForm(store, CurrentDeviceName()))
+            if (changingStorage) return false;
+            using (var form = new SyncRulesForm(store, CurrentDeviceName(), historyWrites))
             {
                 if (preferencesForm != null && !preferencesForm.IsDisposed)
                 {
@@ -402,7 +411,33 @@ namespace Clipman
             }));
         }
 
-        private void ApplyPreferences(AppSettings updated)
+        private async Task ApplyPreferences(AppSettings updated)
+        {
+            try
+            {
+                await ApplyPreferencesCore(updated);
+            }
+            finally
+            {
+                if (changingStorage)
+                {
+                    changingStorage = false;
+                    if (historyForm != null && !historyForm.IsDisposed) historyForm.SetStorageChanging(false);
+                    if (exitAfterStorageChange)
+                    {
+                        ExitThread();
+                    }
+                    else if (retryClipboardAfterStorageChange)
+                    {
+                        var deliberate = saveClipboardAfterStorageChange;
+                        retryClipboardAfterStorageChange = saveClipboardAfterStorageChange = false;
+                        BeginInvokeIfReady(() => HandleClipboardUpdate(deliberate, recovery: true));
+                    }
+                }
+            }
+        }
+
+        private async Task ApplyPreferencesCore(AppSettings updated)
         {
             var nextDatabasePassword = databasePassword;
             if (updated.PasswordClearRequested)
@@ -453,13 +488,21 @@ namespace Clipman
                 settings.InstallUpdatesSilently != updated.InstallUpdatesSilently;
             var autoRemoteCopyTurnedOn = !settings.AutoCopyLatestRemoteText && updated.AutoCopyLatestRemoteText;
             var saveListPositionTurnedOff = settings.SaveListPosition && !updated.SaveListPosition;
+            var deviceChanged = !string.Equals(settings.DeviceName, updated.DeviceName, StringComparison.Ordinal);
             var linksHistoryVisibilityChanged = settings.LinksHistoryEnabled != updated.LinksHistoryEnabled;
             var richTextHistoryVisibilityChanged = settings.RichTextHistoryEnabled != updated.RichTextHistoryEnabled;
             var oldSettingsDirectory = settingsStore.SettingsDirectory;
-            if (databaseChanged || encryptionChanged)
+            if (databaseChanged || encryptionChanged || deviceChanged)
             {
-                if (historyForm != null) historyForm.WaitForPendingHistoryChange();
-                store.FlushLastUsedSaves();
+                changingStorage = true;
+                if (historyForm != null && !historyForm.IsDisposed)
+                {
+                    historyForm.SetStorageChanging(true);
+                    await historyForm.PendingHistoryChange;
+                }
+                if (secretsForm != null && !secretsForm.IsDisposed) await secretsForm.PendingChange;
+                await historyWrites.Drain();
+                await Task.Run(() => store.FlushLastUsedSaves());
             }
             settingsStore.Save(updated);
             databasePassword = nextDatabasePassword;
@@ -526,7 +569,11 @@ namespace Clipman
             settings.RememberDatabasePassword = updated.RememberDatabasePassword;
             settings.ProtectedDatabasePassword = updated.ProtectedDatabasePassword;
             settings.LastPreferencesTab = updated.LastPreferencesTab;
-            store.SetMachineName(CurrentDeviceName());
+            if (deviceChanged)
+            {
+                var device = CurrentDeviceName();
+                await Task.Run(() => store.SetMachineName(device));
+            }
             if (saveListPositionTurnedOff)
             {
                 settings.LastSelectedIndex = -1;
@@ -537,8 +584,8 @@ namespace Clipman
                 SharedUpdateStateStore.PublishCurrentBuild(SharedExecutableSettingsDirectory(), Application.ExecutablePath);
                 RestartSharedUpdateWatchers();
                 sounds = new SoundService(appDirectory, settingsStore.SettingsDirectory);
-                ReopenFileHistoryStore();
-                ReopenSecretStore();
+                await ReopenFileHistoryStore();
+                await ReopenSecretStore();
             }
             if (sendToChanged)
             {
@@ -555,33 +602,34 @@ namespace Clipman
             {
                 if (wasServerStorageEnabled && !IsServerStorageEnabled())
                 {
-                    MergeServerCacheIntoConfiguredDatabase(serverCacheBeforeStorageChange);
+                    await Task.Run(() => MergeServerCacheIntoConfiguredDatabase(serverCacheBeforeStorageChange));
                 }
-                ResolveDatabasePassword();
+                await ResolveDatabasePasswordForPreferences();
                 ResolveDatabaseLocation();
-                SeedServerCacheFromConfiguredDatabase();
-                store.SetDatabasePath(EffectiveTextHistoryDatabasePath(), CurrentDatabasePassword);
-                ConfigureTextHistoryServerStorage();
+                var historyPath = EffectiveTextHistoryDatabasePath();
+                await Task.Run(() =>
+                {
+                    SeedServerCacheFromConfiguredDatabase();
+                    store.SetDatabasePath(historyPath, CurrentDatabasePassword);
+                    ConfigureTextHistoryServerStorage();
+                });
                 ResetRemoteAutoCopyBaseline();
-                ReopenSecretStore();
+                await ReopenSecretStore();
             }
             else if (encryptionChanged)
             {
                 if (!updated.PasswordClearRequested)
                 {
-                    ResolveDatabasePassword();
+                    await ResolveDatabasePasswordForPreferences();
                 }
-                store.ChangeDatabasePassword();
-                ConfigureTextHistoryServerStorage();
-                if (!settingsDirectoryChanged)
+                await Task.Run(() =>
                 {
-                    fileEventStore.ChangeDatabasePassword();
-                }
-                if (secretStore != null)
-                {
-                    secretStore.ChangeDatabasePassword();
-                }
-                ReopenSecretStore();
+                    store.ChangeDatabasePassword();
+                    ConfigureTextHistoryServerStorage();
+                    if (!settingsDirectoryChanged) fileEventStore.ChangeDatabasePassword();
+                    if (secretStore != null) secretStore.ChangeDatabasePassword();
+                });
+                await ReopenSecretStore();
             }
             RegisterHotkeys();
             if (startupChanged)
@@ -609,6 +657,7 @@ namespace Clipman
 
         private void ShowSecrets()
         {
+            if (changingStorage) return;
             var password = CurrentDatabasePassword();
             if (string.IsNullOrEmpty(password))
             {
@@ -631,7 +680,7 @@ namespace Clipman
 
             if (secretsForm == null || secretsForm.IsDisposed)
             {
-                secretsForm = new SecretsForm(secretStore, RegisterHotkeys, QuickPasteSecret);
+                secretsForm = new SecretsForm(secretStore, RegisterHotkeys, QuickPasteSecret, historyWrites);
                 secretsForm.FormClosed += (s, e) => secretsForm = null;
             }
             if (historyForm != null && !historyForm.IsDisposed && historyForm.Visible)
@@ -718,7 +767,15 @@ namespace Clipman
                 }
 
                 var result = LinkTitleFetcher.Fetch(request.Uri);
-                BeginInvokeIfReady(() => CompleteAutomaticWebsiteTitle(request, result));
+                BeginInvokeIfReady(() =>
+                {
+                    if (changingStorage)
+                    {
+                        lock (automaticWebsiteTitleLock) automaticWebsiteTitleEntryIds.Remove(request.EntryId);
+                        return;
+                    }
+                    QueueClipboardStorage(() => CompleteAutomaticWebsiteTitle(request, result));
+                });
             }
         }
 
@@ -824,8 +881,14 @@ namespace Clipman
 
         internal void HandleClipboardUpdate(bool deliberate = false, uint clipboardSequence = 0, bool recovery = false, bool startupCapture = false, long? observedMilliseconds = null)
         {
+            if (changingStorage)
+            {
+                retryClipboardAfterStorageChange = true;
+                saveClipboardAfterStorageChange |= deliberate;
+                return;
+            }
             var captureMilliseconds = observedMilliseconds ?? ClipboardFloodGuard.MonotonicMilliseconds();
-            if (!deliberate && clipboardSequence == 0)
+            if (clipboardSequence == 0)
             {
                 clipboardSequence = NativeMethods.GetClipboardSequenceNumber();
             }
@@ -860,14 +923,14 @@ namespace Clipman
 
             if (!deliberate && !settings.Active)
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 sounds.Skip(settings.SoundsEnabled);
                 return;
             }
 
             if (!deliberate && IsIgnoredProcess(sourceProcessName))
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 sounds.Skip(settings.SoundsEnabled);
                 return;
             }
@@ -875,7 +938,7 @@ namespace Clipman
             var privacySignal = ClipboardPrivacySignals.Detect();
             if (privacySignal != null)
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 lastClipboardPrivacySignal = privacySignal.Reason;
                 sounds.Exclude(settings.SoundsEnabled);
                 return;
@@ -886,29 +949,15 @@ namespace Clipman
             if (settings.RichTextHistoryEnabled && settings.IncludeImagesInRichText &&
                 !Clipboard.ContainsText(TextDataFormat.UnicodeText) && RichImageData.ClipboardHasStandaloneImage())
             {
-                clipMergeDetector.Reset();
                 var imageCapture = RichImageData.CaptureFromClipboard(FriendlyProcessName(sourceProcessName));
                 if (imageCapture == null)
                 {
-                    sounds.Skip(settings.SoundsEnabled);
-                    return;
-                }
-                if (store.EmbeddedImageByteCount() + imageCapture.ImageBytes > RichImageData.MaximumDatabaseImageBytes)
-                {
-                    Program.WriteRuntimeLog("Clipman did not store a clipboard image because the 8 MiB history image budget is full.", null);
+                    QueueClipboardStorage(clipMergeDetector.Reset);
                     sounds.Skip(settings.SoundsEnabled);
                     return;
                 }
                 var imageGroup = settings.AutoGroupByApp ? FriendlyProcessName(sourceProcessName) : string.Empty;
-                store.AddText(imageCapture.Text, DuplicateModeForCapture(startupCapture, settings.DuplicateMode), settings.MaxHistoryEntries, settings.MaxHistoryDays, imageGroup, imageCapture.RichText);
-                if (IsStorageUnavailable())
-                {
-                    sounds.Skip(settings.SoundsEnabled);
-                    UpdateTray();
-                    return;
-                }
-                RememberReceivedHistoryTab(HistoryTabs.RichText);
-                sounds.Copy(settings.SoundsEnabled);
+                QueueCapturedImage(imageCapture, imageGroup, startupCapture);
                 return;
             }
 
@@ -930,26 +979,37 @@ namespace Clipman
             }
             if (fileSummary != null && urlOnlyText == null)
             {
-                if (startupCapture && fileEventStore.Contains(fileSummary))
-                {
-                    return;
-                }
-                HandleCapturedFileEvent(fileSummary, sourceProcessName, deliberate, clipboardSequence, captureMilliseconds);
+                var mergeEnabled = settings.ClipMergeEnabled;
+                var mergeWindow = settings.ClipMergeWindowMilliseconds;
+                var removeUnavailable = settings.AutoRemoveUnavailableFileHistoryEvents;
+                var device = CurrentDeviceName();
+                string imageFilePath = null;
                 if (settings.RichTextHistoryEnabled && settings.IncludeImagesInRichText && settings.AutoAddImageFilesToRichText)
                 {
-                    string imageFilePath;
                     string ignoredFailureMessage;
-                    if (RichImageData.TryGetSingleClipboardImageFile(out imageFilePath, out ignoredFailureMessage))
-                    {
-                        AddCopiedImageFileToRichTextAsync(imageFilePath, sourceProcessName);
-                    }
+                    RichImageData.TryGetSingleClipboardImageFile(out imageFilePath, out ignoredFailureMessage);
                 }
+                var imageGroup = settings.AutoGroupByApp ? FriendlyProcessName(sourceProcessName) : string.Empty;
+                var imageDuplicateMode = settings.DuplicateMode;
+                var imageMaxEntries = settings.MaxHistoryEntries;
+                var imageMaxDays = settings.MaxHistoryDays;
+                QueueClipboardStorage(() =>
+                {
+                    if (startupCapture && fileEventStore.Contains(fileSummary)) return;
+                    HandleCapturedFileEvent(fileSummary, sourceProcessName, deliberate, clipboardSequence,
+                        captureMilliseconds, mergeEnabled, mergeWindow, removeUnavailable, device);
+                    if (!string.IsNullOrEmpty(imageFilePath))
+                    {
+                        SaveCapturedImage(RichImageData.CaptureFromFile(imageFilePath), imageGroup, imageDuplicateMode,
+                            imageMaxEntries, imageMaxDays, false);
+                    }
+                });
                 return;
             }
 
             if (!hasUnicodeText && urlOnlyText == null)
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 sounds.Skip(settings.SoundsEnabled);
                 return;
             }
@@ -970,7 +1030,7 @@ namespace Clipman
 
             if (string.IsNullOrEmpty(text))
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 if (deliberate)
                 {
                     sounds.Skip(settings.SoundsEnabled);
@@ -979,39 +1039,58 @@ namespace Clipman
             }
 
             var richText = settings.RichTextHistoryEnabled ? RichTextData.CaptureFromClipboard() : null;
-            var rawText = text;
-
-            if (!deliberate && store.HasRecentlyTouchedRemoteText(text, CurrentDeviceName(), 90000))
-            {
-                return;
-            }
 
             var sensitiveMatch = deliberate ? null : SensitiveDataExclusion.FindMatch(text, settings);
             if (sensitiveMatch != null)
             {
-                clipMergeDetector.Reset();
+                QueueClipboardStorage(clipMergeDetector.Reset);
                 sounds.Exclude(settings.SoundsEnabled);
                 return;
             }
 
-            if (!deliberate && settings.AutoRemoveUrlTracking)
+            var cleanTracking = !deliberate && settings.AutoRemoveUrlTracking;
+            var mergeText = settings.ClipMergeEnabled;
+            var mergeMilliseconds = settings.ClipMergeWindowMilliseconds;
+            var separator = ClipMergeDetector.ResolveSeparator(settings.ClipMergeSeparatorMode, settings.ClipMergeCustomSeparator);
+            var duplicateMode = DuplicateModeForCapture(startupCapture, settings.DuplicateMode);
+            var maxEntries = settings.MaxHistoryEntries;
+            var maxDays = settings.MaxHistoryDays;
+            var deviceName = CurrentDeviceName();
+            var group = settings.AutoGroupByApp ? FriendlyProcessName(sourceProcessName) : string.Empty;
+            QueueClipboardStorage(() => SaveCapturedText(text, richText, group, sourceProcessName, clipboardSequence,
+                captureMilliseconds, deliberate, cleanTracking, mergeText, mergeMilliseconds, separator,
+                duplicateMode, maxEntries, maxDays, deviceName));
+        }
+
+        private void QueueClipboardStorage(Action operation)
+        {
+            // Keep clipboard observations and their ClipMerge state in the original order.
+            historyWrites.Enqueue(() =>
             {
-                var cleaned = UrlTrackingCleaner.CleanText(text);
-                if (!string.Equals(cleaned, text, StringComparison.Ordinal))
+                try { operation(); }
+                catch (Exception ex)
                 {
-                    text = cleaned;
-                    richText = null;
-                    try
-                    {
-                        SetClipboardIgnoringNotification(() => Clipboard.SetText(text, TextDataFormat.UnicodeText));
-                    }
-                    catch
-                    {
-                    }
+                    Program.WriteRuntimeLog("Clipman could not save a clipboard capture.", ex);
+                    BeginInvokeIfReady(() => sounds.Skip(settings.SoundsEnabled));
                 }
+                return true;
+            });
+        }
+
+        private void SaveCapturedText(string rawText, RichTextPayload richText, string group, string sourceProcessName,
+            uint clipboardSequence, long captureMilliseconds, bool deliberate, bool cleanTracking, bool mergeEnabled,
+            int mergeWindow, string separator, string duplicateMode, int maxEntries, int maxDays, string device)
+        {
+            if (!deliberate && store.HasRecentlyTouchedRemoteText(rawText, device, 90000)) return;
+            var text = cleanTracking ? UrlTrackingCleaner.CleanText(rawText) : rawText;
+            var cleaned = !string.Equals(text, rawText, StringComparison.Ordinal);
+            if (cleaned)
+            {
+                richText = null;
+                clipMergeDetector.Reset();
+                BeginInvokeIfReady(() => ReplaceCapturedClipboardText(clipboardSequence, text));
             }
 
-            var group = settings.AutoGroupByApp ? FriendlyProcessName(sourceProcessName) : string.Empty;
             var textObservation = new ClipMergeObservation
             {
                 Kind = ClipMergeKind.Text,
@@ -1023,8 +1102,8 @@ namespace Clipman
             var mergeDecision = clipMergeDetector.Observe(
                 textObservation,
                 captureMilliseconds,
-                settings.ClipMergeEnabled,
-                settings.ClipMergeWindowMilliseconds,
+                mergeEnabled,
+                mergeWindow,
                 deliberate);
             if (mergeDecision.SuppressDuplicate)
             {
@@ -1034,45 +1113,52 @@ namespace Clipman
             if (mergeDecision.ShouldMerge)
             {
                 var baseText = Convert.ToString(mergeDecision.Base.Payload) ?? string.Empty;
-                var mergedText = baseText + ClipMergeDetector.ResolveSeparator(settings.ClipMergeSeparatorMode, settings.ClipMergeCustomSeparator) + text;
+                var mergedText = baseText + separator + text;
                 storedEntry = store.MergeCapturedText(
                     mergeDecision.Base.HistoryId,
                     mergeDecision.FirstTap.HistoryId,
                     mergedText,
-                    settings.MaxHistoryEntries,
-                    settings.MaxHistoryDays,
+                    maxEntries,
+                    maxDays,
                     group);
                 if (storedEntry != null)
                 {
-                    try
-                    {
-                        SetClipboardIgnoringNotification(() => Clipboard.SetText(mergedText, TextDataFormat.UnicodeText));
-                    }
-                    catch
-                    {
-                    }
                     textObservation.Signature = mergedText;
                     textObservation.Payload = mergedText;
                     clipMergeDetector.CompleteMerge(textObservation, storedEntry.Id);
-                    RememberReceivedHistoryTab(LinkClassifier.IsLinkOnlyText(mergedText) ? HistoryTabs.Links : HistoryTabs.Text);
-                    sounds.Merge(settings.SoundsEnabled);
+                    BeginInvokeIfReady(() =>
+                    {
+                        ReplaceCapturedClipboardText(clipboardSequence, mergedText);
+                        RememberReceivedHistoryTab(LinkClassifier.IsLinkOnlyText(mergedText) ? HistoryTabs.Links : HistoryTabs.Text);
+                        sounds.Merge(settings.SoundsEnabled);
+                    });
                     return;
                 }
             }
 
-            storedEntry = store.AddText(text, DuplicateModeForCapture(startupCapture, settings.DuplicateMode), settings.MaxHistoryEntries, settings.MaxHistoryDays, group, richText);
+            storedEntry = store.AddText(text, duplicateMode, maxEntries, maxDays, group, richText);
             clipMergeDetector.SetCurrentHistoryId(storedEntry == null ? string.Empty : storedEntry.Id);
-            if (IsStorageUnavailable())
+            var unavailable = IsStorageUnavailable();
+            var tab = richText != null ? HistoryTabs.RichText : LinkClassifier.IsLinkOnlyText(text) ? HistoryTabs.Links : HistoryTabs.Text;
+            BeginInvokeIfReady(() =>
             {
-                sounds.Skip(settings.SoundsEnabled);
-                UpdateTray();
-                return;
-            }
+                if (unavailable)
+                {
+                    sounds.Skip(settings.SoundsEnabled);
+                    UpdateTray();
+                    return;
+                }
+                RememberReceivedHistoryTab(tab);
+                sounds.Copy(settings.SoundsEnabled);
+                QueueAutomaticWebsiteTitle(storedEntry, deliberate);
+            });
+        }
 
-            RememberReceivedHistoryTab(richText != null ? HistoryTabs.RichText : LinkClassifier.IsLinkOnlyText(text) ? HistoryTabs.Links : HistoryTabs.Text);
-
-            sounds.Copy(settings.SoundsEnabled);
-            QueueAutomaticWebsiteTitle(storedEntry, deliberate);
+        private void ReplaceCapturedClipboardText(uint expectedSequence, string text)
+        {
+            if (NativeMethods.GetClipboardSequenceNumber() != expectedSequence) return;
+            try { SetClipboardIgnoringNotification(() => Clipboard.SetText(text, TextDataFormat.UnicodeText), false); }
+            catch (ExternalException) { }
         }
 
         internal static string DuplicateModeForCapture(bool startupCapture, string configuredMode)
@@ -1080,28 +1166,42 @@ namespace Clipman
             return startupCapture ? "Ignore" : configuredMode;
         }
 
-        private void AddCopiedImageFileToRichTextAsync(string path, string sourceProcessName)
+        private void QueueCapturedImage(RichImageCapture capture, string group, bool startupCapture)
         {
-            ThreadPool.QueueUserWorkItem(_ =>
+            var duplicateMode = DuplicateModeForCapture(startupCapture, settings.DuplicateMode);
+            var maxEntries = settings.MaxHistoryEntries;
+            var maxDays = settings.MaxHistoryDays;
+            QueueClipboardStorage(() =>
             {
-                var capture = RichImageData.CaptureFromFile(path);
-                if (capture == null)
+                clipMergeDetector.Reset();
+                SaveCapturedImage(capture, group, duplicateMode, maxEntries, maxDays, true);
+            });
+        }
+
+        private void SaveCapturedImage(RichImageCapture capture, string group, string duplicateMode,
+            int maxEntries, int maxDays, bool standalone)
+        {
+            if (capture == null) return;
+            if (store.EmbeddedImageByteCount() + capture.ImageBytes > RichImageData.MaximumDatabaseImageBytes)
+            {
+                Program.WriteRuntimeLog("Clipman did not store a clipboard image because the history image budget is full.", null);
+                if (standalone) BeginInvokeIfReady(() => sounds.Skip(settings.SoundsEnabled));
+                return;
+            }
+            store.AddText(capture.Text, duplicateMode, maxEntries, maxDays, group, capture.RichText);
+            var unavailable = IsStorageUnavailable();
+            BeginInvokeIfReady(() =>
+            {
+                if (unavailable)
                 {
-                    Program.WriteRuntimeLog("Clipman could not add the copied image file to Rich Text history because it was unavailable or invalid.", null);
-                    return;
+                    if (standalone) sounds.Skip(settings.SoundsEnabled);
+                    UpdateTray();
                 }
-                BeginInvokeIfReady(() =>
+                else if (standalone)
                 {
-                    if (!settings.RichTextHistoryEnabled || !settings.IncludeImagesInRichText || !settings.AutoAddImageFilesToRichText) return;
-                    if (store.EmbeddedImageByteCount() + capture.ImageBytes > RichImageData.MaximumDatabaseImageBytes)
-                    {
-                        Program.WriteRuntimeLog("Clipman did not add a copied image file to Rich Text history because the 8 MiB history image budget is full.", null);
-                        return;
-                    }
-                    var group = settings.AutoGroupByApp ? FriendlyProcessName(sourceProcessName) : string.Empty;
-                    store.AddText(capture.Text, settings.DuplicateMode, settings.MaxHistoryEntries, settings.MaxHistoryDays, group, capture.RichText);
-                    if (IsStorageUnavailable()) UpdateTray();
-                });
+                    RememberReceivedHistoryTab(HistoryTabs.RichText);
+                    sounds.Copy(settings.SoundsEnabled);
+                }
             });
         }
 
@@ -1126,7 +1226,9 @@ namespace Clipman
             receivedHistoryTabPending = true;
         }
 
-        private void HandleCapturedFileEvent(ClipboardEventSummary summary, string sourceProcessName, bool deliberate, uint clipboardSequence, long observedMilliseconds)
+        private void HandleCapturedFileEvent(ClipboardEventSummary summary, string sourceProcessName, bool deliberate,
+            uint clipboardSequence, long observedMilliseconds, bool mergeEnabled, int mergeWindow, bool removeUnavailable,
+            string device)
         {
             if (summary == null || summary.Files == null || summary.Files.Count == 0) return;
             if (string.IsNullOrWhiteSpace(summary.Operation)) summary.Operation = "Copy";
@@ -1142,8 +1244,8 @@ namespace Clipman
             var decision = clipMergeDetector.Observe(
                 observation,
                 observedMilliseconds,
-                settings.ClipMergeEnabled,
-                settings.ClipMergeWindowMilliseconds,
+                mergeEnabled,
+                mergeWindow,
                 deliberate);
 
             if (decision.SuppressDuplicate)
@@ -1174,7 +1276,7 @@ namespace Clipman
                         CapturedAt = DateTime.Now,
                         Source = summary.Source,
                         Operation = summary.Operation,
-                        SourceMachine = CurrentDeviceName(),
+                        SourceMachine = device,
                         ContainsText = true,
                         FileCount = mergedFiles.Count,
                         Files = mergedFiles,
@@ -1183,12 +1285,16 @@ namespace Clipman
                     var saved = fileEventStore.MergeCapturedEvents(decision.Base.HistoryId, decision.FirstTap.HistoryId, merged);
                     if (saved != null && string.IsNullOrWhiteSpace(fileEventStore.LastStorageError))
                     {
-                        WriteMergedFilesToClipboard(mergedFiles, merged.Operation);
                         observation.Signature = FileMergeSignature(mergedFiles, merged.Operation);
                         observation.Payload = CloneClipboardEvent(merged);
                         clipMergeDetector.CompleteMerge(observation, saved.Id);
-                        RememberReceivedHistoryTab(HistoryTabs.Files);
-                        sounds.Merge(settings.SoundsEnabled);
+                        BeginInvokeIfReady(() =>
+                        {
+                            if (NativeMethods.GetClipboardSequenceNumber() == clipboardSequence)
+                                WriteMergedFilesToClipboard(mergedFiles, merged.Operation);
+                            RememberReceivedHistoryTab(HistoryTabs.Files);
+                            sounds.Merge(settings.SoundsEnabled);
+                        });
                         return;
                     }
                 }
@@ -1196,19 +1302,20 @@ namespace Clipman
 
             var stored = fileEventStore.Add(summary);
             clipMergeDetector.SetCurrentHistoryId(stored == null ? string.Empty : stored.Id);
-            if (settings.AutoRemoveUnavailableFileHistoryEvents)
+            if (removeUnavailable)
             {
                 fileEventStore.RemoveUnavailableEvents();
             }
-            if (string.IsNullOrWhiteSpace(fileEventStore.LastStorageError))
+            var savedFileEvent = string.IsNullOrWhiteSpace(fileEventStore.LastStorageError);
+            BeginInvokeIfReady(() =>
             {
-                RememberReceivedHistoryTab(HistoryTabs.Files);
-                sounds.Copy(settings.SoundsEnabled);
-            }
-            else
-            {
-                sounds.Skip(settings.SoundsEnabled);
-            }
+                if (savedFileEvent)
+                {
+                    RememberReceivedHistoryTab(HistoryTabs.Files);
+                    sounds.Copy(settings.SoundsEnabled);
+                }
+                else sounds.Skip(settings.SoundsEnabled);
+            });
         }
 
         private void WriteMergedFilesToClipboard(IEnumerable<string> paths, string operation)
@@ -1224,7 +1331,7 @@ namespace Clipman
             data.SetData("Preferred DropEffect", false, new MemoryStream(BitConverter.GetBytes(effect)));
             try
             {
-                SetClipboardIgnoringNotification(() => Clipboard.SetDataObject(data, true));
+                SetClipboardIgnoringNotification(() => Clipboard.SetDataObject(data, true), false);
             }
             catch
             {
@@ -1242,7 +1349,10 @@ namespace Clipman
 
         private List<ClipboardEventSummary> GetRecentClipboardEvents()
         {
-            return fileEventStore.GetEvents(settings.FileHistorySortMode, settings.FileHistorySortDescending);
+            List<ClipboardEventSummary> events;
+            if (fileEventStore.TryGetEvents(settings.FileHistorySortMode, settings.FileHistorySortDescending, out events))
+                displayedFileEvents = events;
+            return displayedFileEvents;
         }
 
         private int DeleteRecentClipboardEvents(List<string> ids)
@@ -1270,7 +1380,7 @@ namespace Clipman
             fileEventStore.MoveEvents(ids, direction);
         }
 
-        private bool ClearTextHistory()
+        private Func<bool> PrepareClearTextHistory()
         {
             var password = CurrentDatabasePassword();
             if (!string.IsNullOrEmpty(password))
@@ -1281,7 +1391,7 @@ namespace Clipman
                 if (!string.Equals(entered, password, StringComparison.Ordinal))
                 {
                     MessageBox.Show("The history password did not match. Clipboard history was not cleared.", "Clipman", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return false;
+                    return null;
                 }
             }
 
@@ -1293,15 +1403,14 @@ namespace Clipman
                 "If history is shared, these deletions sync to other devices. A timestamped database backup is made first when a database file exists.";
             if (MessageBox.Show(message, "Clear Clipman history", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             {
-                return false;
+                return null;
             }
 
-            BackupDatabase(store.DatabasePath, "before-clear-history");
-            if (store.ClearHistory()) return true;
-
-            MessageBox.Show("Clipman could not finish saving or syncing the clear. Reconnect your storage and check history before trying again.",
-                "Clear Clipman history", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return false;
+            return () =>
+            {
+                BackupDatabase(store.DatabasePath, "before-clear-history");
+                return store.ClearHistory();
+            };
         }
 
         private static void BackupDatabase(string databasePath, string reason)
@@ -2403,17 +2512,18 @@ namespace Clipman
             }
         }
 
-        private void SetClipboardIgnoringNotification(Action setClipboard)
+        private void SetClipboardIgnoringNotification(Action setClipboard, bool resetMerge = true)
         {
             if (setClipboard == null) return;
-            clipMergeDetector.Reset();
+            if (resetMerge) QueueClipboardStorage(clipMergeDetector.Reset);
             setClipboard();
             clipboardNotifications.Ignore(NativeMethods.GetClipboardSequenceNumber());
         }
 
         private void ResetRemoteAutoCopyBaseline()
         {
-            var entry = store == null ? null : store.GetNewestRemoteEntry(CurrentDeviceName());
+            ClipEntry entry = null;
+            if (store != null && !store.TryRead(() => store.GetNewestRemoteEntry(CurrentDeviceName()), out entry)) return;
             if (entry == null)
             {
                 lastAutoCopiedRemoteEntryId = string.Empty;
@@ -2489,10 +2599,11 @@ namespace Clipman
 
         private void FileEventStoreChanged(object sender, EventArgs e)
         {
-            if (historyForm != null && !historyForm.IsDisposed)
+            BeginInvokeIfReady(() =>
             {
-                historyForm.BeginInvoke(new Action(() => historyForm.RefreshFileClipboardEvents()));
-            }
+                if (historyForm != null && !historyForm.IsDisposed && !changingStorage)
+                    historyForm.RefreshFileClipboardEvents();
+            });
         }
 
         private string TrayText()
@@ -2546,6 +2657,13 @@ namespace Clipman
 
         private string HistorySteadyStatusText()
         {
+            string status;
+            if (store != null && store.TryRead(ReadHistorySteadyStatus, out status)) steadyHistoryStatus = status;
+            return steadyHistoryStatus;
+        }
+
+        private string ReadHistorySteadyStatus()
+        {
             var monitoring = settings.Active ? string.Empty : "Monitoring off. ";
             var fileStorageError = fileEventStore == null ? string.Empty : fileEventStore.LastStorageError;
             // The channel notice is good news about one entry; it must never stand in for a storage
@@ -2587,11 +2705,22 @@ namespace Clipman
             return settings.Active ? "Ready. Using local or shared-folder history." : "Monitoring off. Using local or shared-folder history.";
         }
 
+        protected override void ExitThreadCore()
+        {
+            if (changingStorage)
+            {
+                exitAfterStorageChange = true;
+                return;
+            }
+            base.ExitThreadCore();
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
                 if (historyForm != null) historyForm.WaitForPendingHistoryChange();
+                historyWrites.Drain().GetAwaiter().GetResult();
                 if (closeEvent != null) closeEvent.Dispose();
                 if (showEvent != null) showEvent.Dispose();
                 if (recoverEvent != null) recoverEvent.Dispose();
@@ -2771,23 +2900,16 @@ namespace Clipman
             }
         }
 
-        private void ReopenFileHistoryStore()
+        private async Task ReopenFileHistoryStore()
         {
-            if (historyForm != null) historyForm.WaitForPendingHistoryChange();
-            try
-            {
-                if (fileEventStore != null)
-                {
-                    fileEventStore.Changed -= FileEventStoreChanged;
-                    fileEventStore.Dispose();
-                }
-            }
-            catch
-            {
-            }
-
-            fileEventStore = new FileClipboardEventStore(settingsStore.DefaultFileHistoryDatabasePath(), CurrentDatabasePassword);
+            var path = settingsStore.DefaultFileHistoryDatabasePath();
+            var replacement = await Task.Run(() => new FileClipboardEventStore(path, CurrentDatabasePassword));
+            var previous = fileEventStore;
+            if (previous != null) previous.Changed -= FileEventStoreChanged;
+            fileEventStore = replacement;
             fileEventStore.Changed += FileEventStoreChanged;
+            displayedFileEvents = new List<ClipboardEventSummary>();
+            if (previous != null) await Task.Run(() => previous.Dispose());
         }
 
         private void ApplyStartupRegistration(bool showErrors)
@@ -2857,6 +2979,14 @@ namespace Clipman
         {
             ResolveDatabasePassword(EffectiveTextHistoryDatabasePath(), message => PasswordPromptForm.Ask(
                 "Clipman history password", message));
+        }
+
+        private Task ResolveDatabasePasswordForPreferences()
+        {
+            var path = EffectiveTextHistoryDatabasePath();
+            return Task.Run(() => ResolveDatabasePassword(path, message =>
+                (string)invoker.Invoke(new Func<string>(() =>
+                    PasswordPromptForm.Ask("Unlock Clipman history", message)))));
         }
 
         private void ResolveDatabasePassword(string activeDatabasePath, Func<string, string> requestPassword)
@@ -3175,11 +3305,12 @@ namespace Clipman
             return settingsStore.DefaultSecretsDatabasePath();
         }
 
-        private void ReopenSecretStore()
+        private async Task ReopenSecretStore()
         {
             try
             {
-                secretStore = new SecretStore(DefaultSecretsDatabasePath(), CurrentDatabasePassword);
+                var path = DefaultSecretsDatabasePath();
+                secretStore = await Task.Run(() => new SecretStore(path, CurrentDatabasePassword));
                 if (secretsForm != null && !secretsForm.IsDisposed)
                 {
                     secretsForm.Close();

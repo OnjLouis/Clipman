@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Clipman
@@ -12,12 +13,27 @@ namespace Clipman
         private readonly Action registerHotkeys;
         private readonly Action<SecretEntry> quickPaste;
         private readonly ListBox list;
+        private readonly HistoryWriteQueue writes;
+        private Task pendingChange;
 
-        public SecretsForm(SecretStore store, Action registerHotkeys, Action<SecretEntry> quickPaste)
+        internal Task PendingChange { get { return pendingChange ?? Task.FromResult(false); } }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (pendingChange != null && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public SecretsForm(SecretStore store, Action registerHotkeys, Action<SecretEntry> quickPaste, HistoryWriteQueue writes = null)
         {
             this.store = store;
             this.registerHotkeys = registerHotkeys;
             this.quickPaste = quickPaste;
+            this.writes = writes ?? new HistoryWriteQueue();
 
             Text = "Clipman Secrets";
             StartPosition = FormStartPosition.CenterParent;
@@ -134,62 +150,64 @@ namespace Clipman
 
         private void AddSecret()
         {
+            if (pendingChange != null) return;
             using (var form = new SecretEditorForm(new SecretEntry(), true))
             {
                 if (form.ShowDialog(this) == DialogResult.OK)
                 {
-                    if (!TrySaveEntry(form.Secret)) return;
-                    registerHotkeys();
-                    RefreshList(form.Secret.Id);
+                    var entry = form.Secret;
+                    ChangeSecret(() => store.SaveEntry(entry), entry.Id, "Could not save the secret.");
                 }
             }
         }
 
         private void EditSelected()
         {
+            if (pendingChange != null) return;
             var entry = SelectedEntry();
             if (entry == null) return;
             using (var form = new SecretEditorForm(entry))
             {
                 if (form.ShowDialog(this) == DialogResult.OK)
                 {
-                    if (!TrySaveEntry(form.Secret)) return;
-                    registerHotkeys();
-                    RefreshList(form.Secret.Id);
+                    var edited = form.Secret;
+                    ChangeSecret(() => store.SaveEntry(edited), edited.Id, "Could not save the secret.");
                 }
             }
         }
 
         private void DeleteSelected()
         {
+            if (pendingChange != null) return;
             var entry = SelectedEntry();
             if (entry == null) return;
             var result = MessageBox.Show(this, "Delete the selected secret?", "Clipman Secrets", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (result != DialogResult.Yes) return;
-            try
-            {
-                store.DeleteEntry(entry.Id);
-            }
-            catch (Exception ex)
-            {
-                ShowStoreError("Could not delete the selected secret.", ex);
-                return;
-            }
-            registerHotkeys();
-            RefreshList(null);
+            ChangeSecret(() => store.DeleteEntry(entry.Id), null, "Could not delete the selected secret.");
         }
 
-        private bool TrySaveEntry(SecretEntry entry)
+        private async void ChangeSecret(Action save, string selectId, string failure)
         {
+            if (pendingChange != null) return;
+            var work = writes.Enqueue(() => { save(); return true; });
+            pendingChange = work;
             try
             {
-                store.SaveEntry(entry);
-                return true;
+                await work;
             }
             catch (Exception ex)
             {
-                ShowStoreError("Could not save the secret.", ex);
-                return false;
+                if (!IsDisposed) ShowStoreError(failure, ex);
+                return;
+            }
+            finally
+            {
+                pendingChange = null;
+            }
+            if (!IsDisposed)
+            {
+                registerHotkeys();
+                RefreshList(selectId);
             }
         }
 
@@ -200,6 +218,7 @@ namespace Clipman
 
         private void PasteSelected()
         {
+            if (pendingChange != null) return;
             var entry = SelectedEntry();
             if (entry == null) return;
             quickPaste(entry);

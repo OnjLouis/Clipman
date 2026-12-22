@@ -334,11 +334,16 @@ namespace Clipman
 
         internal bool TryGetEntryById(string id, out ClipEntry entry)
         {
-            entry = null;
+            return TryRead(() => FindEntryLocked(id), out entry);
+        }
+
+        internal bool TryRead<T>(Func<T> read, out T result)
+        {
+            result = default(T);
             if (!Monitor.TryEnter(sync)) return false;
             try
             {
-                entry = FindEntryLocked(id);
+                result = read();
                 return true;
             }
             finally
@@ -349,9 +354,14 @@ namespace Clipman
 
         private ClipEntry FindEntryLocked(string id)
         {
-            if (string.IsNullOrWhiteSpace(id)) return null;
-            var entry = database.Entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+            var entry = FindStoredEntryLocked(id);
             return entry == null ? null : Clone(entry);
+        }
+
+        private ClipEntry FindStoredEntryLocked(string id)
+        {
+            return string.IsNullOrWhiteSpace(id) ? null :
+                database.Entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
         }
 
         public ClipEntry GetNewestRemoteEntry(string localMachineName)
@@ -801,21 +811,42 @@ namespace Clipman
             {
                 var entry = database.Entries.FirstOrDefault(e => e.Id == id);
                 if (entry == null) return;
-                var now = TimeUtil.NowUnixMs();
-                entry.Name = (name ?? string.Empty).Trim();
-                var hasEmbeddedImage = RichImageData.StoredByteCount(entry.RichText) > 0;
-                var nextText = hasEmbeddedImage ? entry.Text ?? string.Empty : text ?? string.Empty;
-                if (!string.Equals(entry.Text ?? string.Empty, nextText, StringComparison.Ordinal))
-                {
-                    entry.RichText = null;
-                    entry.RichTextUpdatedUnixMs = now;
-                }
-                entry.Text = nextText;
-                entry.LastUsedUnixMs = now;
-                entry.ModifiedUnixMs = now;
+                SetEntryNameAndText(entry, name, text, RichImageData.StoredByteCount(entry.RichText) > 0);
                 SaveLocked();
                 OnChanged();
             }
+        }
+
+        internal bool SetEntryProperties(string id, string name, string text, string group, bool pinned, bool template)
+        {
+            lock (sync)
+            {
+                var entry = FindStoredEntryLocked(id);
+                if (entry == null) return false;
+                var hasEmbeddedImage = RichImageData.StoredByteCount(entry.RichText) > 0;
+                SetEntryNameAndText(entry, name, text, hasEmbeddedImage);
+                entry.Group = CanonicalGroupLocked(group);
+                entry.Pinned = pinned;
+                if (!hasEmbeddedImage) entry.IsTemplate = template;
+                SaveLocked();
+                OnChanged();
+                return true;
+            }
+        }
+
+        private static void SetEntryNameAndText(ClipEntry entry, string name, string text, bool hasEmbeddedImage)
+        {
+            var now = TimeUtil.NowUnixMs();
+            entry.Name = (name ?? string.Empty).Trim();
+            var nextText = hasEmbeddedImage ? entry.Text ?? string.Empty : text ?? string.Empty;
+            if (!string.Equals(entry.Text ?? string.Empty, nextText, StringComparison.Ordinal))
+            {
+                entry.RichText = null;
+                entry.RichTextUpdatedUnixMs = now;
+            }
+            entry.Text = nextText;
+            entry.LastUsedUnixMs = now;
+            entry.ModifiedUnixMs = now;
         }
 
         public void SetTemplate(string id, bool isTemplate)
@@ -979,9 +1010,16 @@ namespace Clipman
 
         public bool TrySetNameIfUnchanged(string id, string expectedText, string name)
         {
+            return TrySetNameIfUnchanged(id, expectedText, name, null);
+        }
+
+        internal bool TrySetNameIfUnchanged(string id, string expectedText, string name, string expectedDatabasePath)
+        {
             if (string.IsNullOrEmpty(id)) return false;
             lock (sync)
             {
+                if (expectedDatabasePath != null && !string.Equals(DatabasePath, expectedDatabasePath, StringComparison.OrdinalIgnoreCase))
+                    return false;
                 var entry = database.Entries.FirstOrDefault(e => e.Id == id);
                 if (entry == null || !string.IsNullOrWhiteSpace(entry.Name) ||
                     !string.Equals(entry.Text ?? string.Empty, expectedText ?? string.Empty, StringComparison.Ordinal))
@@ -1018,15 +1056,45 @@ namespace Clipman
             {
                 var entry = database.Entries.FirstOrDefault(e => e.Id == id);
                 if (entry == null) return;
-                var nextText = text ?? string.Empty;
-                entry.Text = nextText;
-                entry.LastUsedUnixMs = TimeUtil.NowUnixMs();
-                entry.ModifiedUnixMs = entry.LastUsedUnixMs;
-                entry.RichText = null;
-                entry.RichTextUpdatedUnixMs = entry.LastUsedUnixMs;
+                ReplaceEntryText(entry, text, TimeUtil.NowUnixMs());
                 SaveLocked();
                 OnChanged();
             }
+        }
+
+        internal List<string> TransformEntries(IEnumerable<string> ids, Func<string, string> transform)
+        {
+            lock (sync)
+            {
+                var transformed = new List<string>();
+                var now = TimeUtil.NowUnixMs();
+                foreach (var id in ids)
+                {
+                    var entry = FindStoredEntryLocked(id);
+                    if (entry == null) continue;
+                    string text;
+                    try { text = transform(entry.Text ?? string.Empty) ?? string.Empty; }
+                    catch (ArgumentException) { continue; }
+                    catch (FormatException) { continue; }
+                    ReplaceEntryText(entry, text, now);
+                    transformed.Add(text);
+                }
+                if (transformed.Count > 0)
+                {
+                    SaveLocked();
+                    OnChanged();
+                }
+                return transformed;
+            }
+        }
+
+        private static void ReplaceEntryText(ClipEntry entry, string text, long now)
+        {
+            entry.Text = text ?? string.Empty;
+            entry.LastUsedUnixMs = now;
+            entry.ModifiedUnixMs = now;
+            entry.RichText = null;
+            entry.RichTextUpdatedUnixMs = now;
         }
 
         public void MoveEntries(IEnumerable<string> ids, int direction)
