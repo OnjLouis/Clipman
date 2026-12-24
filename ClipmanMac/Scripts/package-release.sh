@@ -89,6 +89,10 @@ zsh "$ROOT/Scripts/test-debug-logger.sh" "$SCRATCH/debug-logger-smoke"
 
 BIN_DIR="$(swift build --package-path "$ROOT" --scratch-path "$SCRATCH" --configuration release --triple "$TARGET_TRIPLE" --show-bin-path)"
 
+# Remove the local build paths in the debug map before copying and signing the executables.
+xcrun strip -S "$BIN_DIR/Clipman"
+xcrun strip -S "$BIN_DIR/ClipmanUnlock"
+
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Clipman" "$APP/Contents/MacOS/Clipman"
 lipo -verify_arch "$ARCH" "$APP/Contents/MacOS/Clipman"
