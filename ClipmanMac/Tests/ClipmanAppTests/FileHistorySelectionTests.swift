@@ -1,9 +1,76 @@
 import AppKit
+import Carbon
 import XCTest
 import ClipmanCore
 @testable import Clipman
 
 final class FileHistorySelectionTests: XCTestCase {
+    @MainActor func testArrowNavigationRetainsSectionFocusAfterSettingsReply() throws {
+        _ = NSApplication.shared
+        let controller = HistoryWindowController()
+        let window = try XCTUnwrap(controller.window)
+        let content = try XCTUnwrap(window.contentView)
+        func button(in view: NSView, tab: String) -> NSButton? {
+            if let button = view as? NSButton, button.identifier?.rawValue == tab { return button }
+            return view.subviews.lazy.compactMap { button(in: $0, tab: tab) }.first
+        }
+        func configure(_ tab: String) {
+            controller.configureSort(
+                textSortMode: "Manual", textDescending: false, fileSortMode: "Manual", fileDescending: false,
+                selectedTab: 0, selectedHistoryTab: tab, historyTabOrder: HistoryTabID.defaultOrder,
+                linksHistoryEnabled: false, richTextHistoryEnabled: false, groupFilter: "All"
+            )
+        }
+        configure(HistoryTabID.text)
+        let text = try XCTUnwrap(button(in: content, tab: HistoryTabID.text))
+        let files = try XCTUnwrap(button(in: content, tab: HistoryTabID.files))
+        XCTAssertTrue(window.makeFirstResponder(text))
+        for (key, target) in [(kVK_RightArrow, files), (kVK_LeftArrow, text)] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(key)
+            ))
+            window.firstResponder?.keyDown(with: event)
+            XCTAssertTrue(window.firstResponder === target)
+            XCTAssertEqual(target.state, .on)
+            configure(target === files ? HistoryTabID.text : HistoryTabID.files)
+            XCTAssertTrue(window.firstResponder === target)
+            XCTAssertEqual(target.state, .on)
+            configure(try XCTUnwrap(target.identifier?.rawValue))
+            XCTAssertTrue(window.firstResponder === target)
+        }
+    }
+
+    @MainActor func testClearingFileRowsPreservesPinnedSelectionAndHandlesEmptyHistory() throws {
+        _ = NSApplication.shared
+        let controller = HistoryWindowController()
+        let pinned = FileClipboardEvent(Files: ["/pinned"], Pinned: true)
+        let normal = FileClipboardEvent(Files: ["/normal"])
+        controller.update(fileEvents: [pinned, normal])
+        controller.showHistoryTab(HistoryTabID.files)
+        let table = try historyTable(for: controller)
+        table.selectRowIndexes(IndexSet(integer: table.numberOfRows - 1), byExtendingSelection: false)
+        controller.update(fileEvents: [pinned])
+        XCTAssertEqual(table.numberOfRows, 1)
+        XCTAssertEqual(table.selectedRow, 0)
+        controller.update(fileEvents: [])
+        XCTAssertEqual(table.numberOfRows, 0)
+        XCTAssertEqual(table.selectedRow, -1)
+        controller.showHistoryTab(HistoryTabID.text)
+        controller.showHistoryTab(HistoryTabID.files)
+        XCTAssertEqual(table.numberOfRows, 0)
+        XCTAssertNil(controller.tableView(table, viewFor: nil, row: 0))
+        XCTAssertGreaterThan(controller.tableView(table, heightOfRow: 0), 0)
+    }
+
+    @MainActor private func historyTable(for controller: HistoryWindowController) throws -> NSTableView {
+        func table(in view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            return view.subviews.lazy.compactMap { table(in: $0) }.first
+        }
+        return try XCTUnwrap(table(in: try XCTUnwrap(controller.window?.contentView)))
+    }
+
     @MainActor func testEnterAndChooseSelectedRestoreEverySelectedEvent() throws {
         _ = NSApplication.shared
         let controller = HistoryWindowController()
@@ -15,11 +82,7 @@ final class FileHistorySelectionTests: XCTestCase {
         controller.showHistoryTab("files")
         let window = try XCTUnwrap(controller.window as? HistoryWindow)
         defer { window.orderOut(nil) }
-        func table(in view: NSView) -> NSTableView? {
-            if let table = view as? NSTableView { return table }
-            return view.subviews.lazy.compactMap { table(in: $0) }.first
-        }
-        let table = try XCTUnwrap(table(in: try XCTUnwrap(window.contentView)))
+        let table = try historyTable(for: controller)
         table.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
         XCTAssertEqual(table.selectedRowIndexes, IndexSet([0, 1]))
         window.onEnter?()

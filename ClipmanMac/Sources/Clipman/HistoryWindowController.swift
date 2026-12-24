@@ -1072,17 +1072,15 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     func update(entries: [ClipEntry]) {
-        rememberSelectionForCurrentMode()
-        let selectedID = mode != .files ? selectedID() : rememberedTextSelectionID
         allEntries = entries
-        applyFilter(preferredSelectedID: selectedID)
+        guard mode != .files else { return }
+        applyFilter(preferredSelectedID: selectedID())
     }
 
     func update(fileEvents: [FileClipboardEvent]) {
-        rememberSelectionForCurrentMode()
-        let selectedID = mode == .files ? selectedID() : rememberedFileSelectionID
         allFileEvents = fileEvents
-        applyFilter(preferredSelectedID: selectedID)
+        guard mode == .files else { return }
+        applyFilter(preferredSelectedID: selectedID())
     }
 
     func showFileHistory() {
@@ -1111,10 +1109,16 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         self.linksHistoryEnabled = linksHistoryEnabled
         self.richTextHistoryEnabled = richTextHistoryEnabled
         self.historyTabOrder = HistoryTabID.normalizeOrder(historyTabOrder)
-        mode = modeForTabID(HistoryTabID.normalize(selectedHistoryTab.isEmpty ? (selectedTab == 1 ? HistoryTabID.files : HistoryTabID.text) : selectedHistoryTab, linksEnabled: linksHistoryEnabled, richTextEnabled: richTextHistoryEnabled))
+        // An earlier selection can arrive from the owner while the user is still navigating.
+        let focusedTab = focusedModeTabID()
+        let savedTab = selectedHistoryTab.isEmpty ? (selectedTab == 1 ? HistoryTabID.files : HistoryTabID.text) : selectedHistoryTab
+        mode = modeForTabID(HistoryTabID.normalize(focusedTab ?? savedTab, linksEnabled: linksHistoryEnabled, richTextEnabled: richTextHistoryEnabled))
         configureModeControl()
         updateToolbarState()
         applyFilter(preferredSelectedID: rememberedSelectionID(for: mode))
+        if let focusedTab, focusedTab != mode.tabID || focusedModeTabID() == nil {
+            focusModeButton(tabID: mode.tabID)
+        }
     }
 
     func configureQuickCopy(showHistoryHotkey: HotkeyDescriptor, toggleMonitoringHotkey: HotkeyDescriptor, saveCurrentClipboardHotkey: HotkeyDescriptor?, quickClipHotkey: HotkeyDescriptor?, quickCopyHotkeys: [String: HotkeyDescriptor], quickPasteModes: [String: String]) {
@@ -1277,6 +1281,17 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
 
     private func configureModeControl() {
         let modes = visibleModes()
+        if !modes.contains(mode) {
+            mode = .text
+        }
+        let currentOrder = modeTabStack.arrangedSubviews.compactMap { $0.identifier?.rawValue }
+        if currentOrder == modes.map(\.tabID) {
+            for (tabID, button) in modeButtons {
+                button.state = tabID == mode.tabID ? .on : .off
+            }
+            configureMainKeyViewLoop()
+            return
+        }
         for view in modeTabStack.arrangedSubviews {
             modeTabStack.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -1287,9 +1302,6 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         modeTabStack.distribution = .fillEqually
         modeTabStack.setAccessibilityLabel("History sections")
 
-        if !modes.contains(mode) {
-            mode = .text
-        }
         for (index, visibleMode) in modes.enumerated() {
             let title = modeTitle(for: visibleMode)
             let button = HistoryModeButton(title: title, target: self, action: #selector(modeButtonClicked(_:)))
@@ -1339,7 +1351,6 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         }
         let targetMode = modes[target]
         setMode(targetMode, notify: true, focusTable: false)
-        focusModeButton(tabID: targetMode.tabID)
     }
 
     private func modeTitle(for mode: Mode) -> String {
@@ -1450,7 +1461,6 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
         guard let tabID = sender.identifier?.rawValue else { return }
         let selectedMode = modeForTabID(tabID)
         setMode(selectedMode, notify: true, focusTable: false)
-        focusModeButton(tabID: selectedMode.tabID)
     }
 
     @objc private func groupToolbarClicked() {
@@ -2938,6 +2948,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
         let id = NSUserInterfaceItemIdentifier("entryCell")
         let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? NSTableCellView()
         cell.identifier = id
@@ -2985,7 +2996,7 @@ final class HistoryWindowController: NSWindowController, NSTableViewDataSource, 
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .separator = rows[row] { return 28 }
+        if rows.indices.contains(row), case .separator = rows[row] { return 28 }
         return 56
     }
 

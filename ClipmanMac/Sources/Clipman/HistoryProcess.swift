@@ -144,7 +144,13 @@ final class HistoryProcess {
     }
 
     private func terminated(_ process: Process) {
-        guard connection?.process === process else { return }
+        guard let connection, connection.process === process else { return }
+        if process.terminationReason == .uncaughtSignal || process.terminationStatus != 0 {
+            let reason = process.terminationReason == .uncaughtSignal ? "signal" : "exit"
+            RuntimeLogger.write("History window process failed.", details: "\(reason)=\(process.terminationStatus)")
+        } else if !connection.closing && !closeRequested {
+            RuntimeLogger.write("History window process exited without closing its session.")
+        }
         stop()
         onExit?()
     }

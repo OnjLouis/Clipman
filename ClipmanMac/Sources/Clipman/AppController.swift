@@ -1156,7 +1156,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         }
         databaseErrorAlertShown = false
         clearStorageFailureIfNeeded(area: "text history")
-        historyWindow.update(entries: sortedTextEntries())
+        refreshTextEntries()
         copyLatestRemoteTextIfNeeded()
     }
 
@@ -1186,7 +1186,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             RuntimeLogger.debug("Initial file history result reached the main thread.", details: "eventCount=\(fileStore.events().count)")
         }
         clearStorageFailureIfNeeded(area: "file history")
-        historyWindow.update(fileEvents: sortedFileEvents())
+        refreshFileEvents()
     }
 
     func fileHistoryStoreDidFail(error: Error) {
@@ -2624,15 +2624,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func refreshHistoryWindow() {
-        let entries = sortedTextEntries()
-        let files = sortedFileEvents()
         if let historyProcess, remoteHistoryVisible {
             historyProcess.updateConfiguration(HistoryConfiguration(settings: settings))
+        }
+        refreshTextEntries()
+        refreshFileEvents()
+        if remoteHistoryVisible {
+            historyProcess?.send(.status(historySteadyStatusText()))
+        }
+    }
+
+    private func refreshTextEntries() {
+        let entries = sortedTextEntries()
+        if let historyProcess, remoteHistoryVisible {
             historyProcess.updateEntries(entries)
-            historyProcess.updateFiles(files)
-            historyProcess.send(.status(historySteadyStatusText()))
         } else {
             historyWindow.update(entries: entries)
+        }
+    }
+
+    private func refreshFileEvents() {
+        let files = sortedFileEvents()
+        if let historyProcess, remoteHistoryVisible {
+            historyProcess.updateFiles(files)
+        } else {
             historyWindow.update(fileEvents: files)
         }
     }
