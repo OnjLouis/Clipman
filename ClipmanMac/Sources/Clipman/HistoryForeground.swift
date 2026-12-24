@@ -59,25 +59,30 @@ final class HistoryForeground: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         transport?.send(command)
     }
 
+    func applyConfiguration(_ value: HistoryConfiguration) {
+        applyingConfiguration = true
+        defer { applyingConfiguration = false }
+        ClipmanMenus.updateMonitoringItem(hotkey: value.toggleMonitoring)
+        history.configureSort(
+            textSortMode: value.textSort, textDescending: value.textDescending,
+            fileSortMode: value.fileSort, fileDescending: value.fileDescending,
+            selectedTab: value.legacyTab, selectedHistoryTab: value.tab, historyTabOrder: value.order,
+            linksHistoryEnabled: value.links, richTextHistoryEnabled: value.richText,
+            groupFilter: value.group, historyFilterType: value.filter, deviceFilter: value.device,
+            confirmDeletions: value.confirmation
+        )
+        history.configureQuickCopy(
+            showHistoryHotkey: value.showHistory, toggleMonitoringHotkey: value.toggleMonitoring,
+            saveCurrentClipboardHotkey: value.saveClipboard, quickClipHotkey: value.quickClip,
+            quickCopyHotkeys: value.copies, quickPasteModes: value.pasteModes
+        )
+    }
+
     private func receive(_ event: HistoryEvent) {
         guard !closing else { return }
         switch event {
         case .configuration(let value):
-            applyingConfiguration = true
-            history.configureSort(
-                textSortMode: value.textSort, textDescending: value.textDescending,
-                fileSortMode: value.fileSort, fileDescending: value.fileDescending,
-                selectedTab: value.legacyTab, selectedHistoryTab: value.tab, historyTabOrder: value.order,
-                linksHistoryEnabled: value.links, richTextHistoryEnabled: value.richText,
-                groupFilter: value.group, historyFilterType: value.filter, deviceFilter: value.device,
-                confirmDeletions: value.confirmation
-            )
-            history.configureQuickCopy(
-                showHistoryHotkey: value.showHistory, toggleMonitoringHotkey: value.toggleMonitoring,
-                saveCurrentClipboardHotkey: value.saveClipboard, quickClipHotkey: value.quickClip,
-                quickCopyHotkeys: value.copies, quickPasteModes: value.pasteModes
-            )
-            applyingConfiguration = false
+            applyConfiguration(value)
         case .entries(let delta):
             guard let next = delta.applying(to: historyEntries) else {
                 closeSession()

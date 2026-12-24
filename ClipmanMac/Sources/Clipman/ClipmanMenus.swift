@@ -46,6 +46,14 @@ enum ClipmanMenus {
 		NSApp.mainMenu = mainMenu
     }
 
+    static func updateMonitoringItem(hotkey: HotkeyDescriptor, title: String = "Toggle Monitoring", enabled: Bool = true) {
+        guard let menu = NSApp.mainMenu?.item(withTitle: "Clipman")?.submenu,
+              let item = menu.items.first(where: { $0.action == NSSelectorFromString("toggleMonitoring:") }) else { return }
+        // Carbon owns the global shortcut. Display it without binding a second action in AppKit.
+        item.title = "\(title) (\(hotkey.description))"
+        item.isEnabled = enabled
+    }
+
 	private static func mainMenuRoot(_ title: String, submenu: NSMenu) -> NSMenuItem {
 		let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
 		item.submenu = submenu

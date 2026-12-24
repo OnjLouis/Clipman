@@ -384,10 +384,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
 		button.setAccessibilityLabel(title)
 		button.setAccessibilityTitle(nil)
 		button.toolTip = statusWarningReason.isEmpty ? nil : "Clipman: \(statusWarningReason)"
-		if let monitoringItem = NSApp.mainMenu?.item(withTitle: "Clipman")?.submenu?.items.first(where: { $0.action == #selector(toggleMonitoring(_:)) }) {
-			monitoringItem.title = settings.monitoringEnabled ? "Turn Monitoring Off" : "Turn Monitoring On"
-			monitoringItem.isEnabled = storageUnavailableReason.isEmpty
-		}
+        ClipmanMenus.updateMonitoringItem(
+            hotkey: settings.toggleMonitoringHotkey,
+            title: settings.monitoringEnabled ? "Turn Monitoring Off" : "Turn Monitoring On",
+            enabled: storageUnavailableReason.isEmpty
+        )
     }
 
     private func buildMainMenu() {
@@ -2437,6 +2438,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             pendingQuickClip = nil
         }
         if let event = pendingForegroundEvent {
+            // Preferences and Secrets can open before History has sent its configuration.
+            historyProcess.updateConfiguration(HistoryConfiguration(settings: settings))
             pendingForegroundEvent = nil
             historyProcess.send(event)
         }

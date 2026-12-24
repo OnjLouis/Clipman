@@ -4,6 +4,29 @@ import XCTest
 @testable import Clipman
 
 final class HotkeyTests: XCTestCase {
+    @MainActor func testMonitoringMenuTracksConfiguredShortcut() throws {
+        let app = NSApplication.shared
+        let previousMain = app.mainMenu
+        let previousWindows = app.windowsMenu
+        let previousHelp = app.helpMenu
+        defer {
+            app.mainMenu = previousMain
+            app.windowsMenu = previousWindows
+            app.helpMenu = previousHelp
+        }
+        let target = HistoryForeground()
+        ClipmanMenus.install(for: target)
+        let menu = try XCTUnwrap(app.mainMenu?.item(withTitle: "Clipman")?.submenu)
+        let item = try XCTUnwrap(menu.items.first { $0.action == NSSelectorFromString("toggleMonitoring:") })
+        var settings = ClipmanSettings.defaults(applicationSupport: FileManager.default.temporaryDirectory)
+        for shortcut in ["Control+Option+F8", "Option+Shift+\\"] {
+            settings.toggleMonitoringHotkey = try XCTUnwrap(HotkeyDescriptor.parse(shortcut))
+            target.applyConfiguration(HistoryConfiguration(settings: settings))
+            XCTAssertEqual(item.title, "Toggle Monitoring (\(shortcut))")
+            XCTAssertTrue(item.keyEquivalent.isEmpty)
+        }
+    }
+
     func testBackslashAndGraveShortcutsSurviveReload() throws {
         try assertShortcutsSurviveReload(historyKeyCode: kVK_ANSI_Backslash, monitoringKeyCode: kVK_ANSI_Grave)
     }
