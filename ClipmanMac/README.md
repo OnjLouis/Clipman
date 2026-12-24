@@ -58,13 +58,14 @@ When database compatibility changes, also perform a manual cross-platform smoke:
 
 Clipman keeps its menu extra while running. Opening History, Preferences, Secrets, or Sync Rules shows Clipman in the Dock and Command-Tab with native menus. After the last window closes, Clipman returns to menu-extra-only mode without quitting clipboard monitoring.
 
-The native menu bar provides Clipman, File, Edit, Actions, Groups, Quick Paste, View, Window, and Help menus. Check for Updates is in the Clipman menu. History commands follow the current tab and selection. Commands that require a history selection are disabled when another Clipman window has focus. In File History, Actions also provides Clear Unpinned File History and Remove Unavailable File Events. Clearing asks for confirmation and never deletes files from disk.
+The native menu bar provides Clipman, File, Edit, Actions, Groups, Quick Paste, View, Window, and Help menus. The Clipman menu includes Check for Updates and shows your current shortcut beside Toggle Monitoring. History commands follow the current tab and selection. Commands that require a history selection are disabled when another Clipman window has focus. In File History, Actions also provides Clear Unpinned File History and Remove Unavailable File Events. Clearing asks for confirmation and never deletes files from disk.
 
 ## History Window Shortcuts
 
 The history window includes an accessible toolbar after the history type control. Set Group, Set to current filter, Filter, selected group status, Sort, Direction, and Preferences remain available there without adding extra Tab stops. Use the native menu bar for the full command set.
 
 - `Command+1` through `Command+4`: switch to the visible history area currently shown at that position. The View menu shows the current assignments.
+- `Left Arrow` or `Right Arrow`: switch sections while keeping focus on the section buttons.
 - `Option+Left` or `Option+Right`: move the focused history tab, keep focus on it, and update the positional `Command+number` assignments.
 - `Tab` or `Shift+Tab`: move between search, the selected history tab, available toolbar controls and the history list. Dialogs also include buttons, checkboxes and pop-up menus, without changing the system keyboard-navigation preference.
 - `Command+G`: group selected text entries.
