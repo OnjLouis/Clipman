@@ -47,7 +47,7 @@ MANAGED_PROGRAM_FILES = (
     "Manual.html",
     "LICENSE.txt",
 ) + tuple("web/" + name for name in (
-    "index.html", "app.js", "pagination.js", "links.js", "purify.min.js", "rich.js",
+    "index.html", "app.js", "handoff.js", "pagination.js", "links.js", "purify.min.js", "rich.js",
     "worker.js", "style.css", "client.wasm", "wasm_exec.js", "icon.png",
     "DOMPurify-LICENSE.txt", "browser-assets.json",
 ))

@@ -114,10 +114,10 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]string{"server": client.BaseURL, "key": key, "token": initialToken})
 			return
 		}
-		files := map[string]string{"/": "index.html", "/app.js": "app.js", "/pagination.js": "pagination.js", "/links.js": "links.js", "/purify.min.js": "purify.min.js", "/rich.js": "rich.js", "/worker.js": "worker.js", "/style.css": "style.css"}
+		files := map[string]string{"/": "index.html", "/app.js": "app.js", "/handoff.js": "handoff.js", "/pagination.js": "pagination.js", "/links.js": "links.js", "/purify.min.js": "purify.min.js", "/rich.js": "rich.js", "/worker.js": "worker.js", "/style.css": "style.css"}
 		if file, found := files[r.URL.Path]; found {
 			data, _ := ui.ReadFile("ui/" + file)
-			contentType := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript", "pagination.js": "text/javascript", "links.js": "text/javascript", "purify.min.js": "text/javascript", "rich.js": "text/javascript", "worker.js": "text/javascript", "style.css": "text/css"}
+			contentType := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript", "handoff.js": "text/javascript", "pagination.js": "text/javascript", "links.js": "text/javascript", "purify.min.js": "text/javascript", "rich.js": "text/javascript", "worker.js": "text/javascript", "style.css": "text/css"}
 			w.Header().Set("Content-Type", contentType[file])
 			_, _ = w.Write(data)
 			return

@@ -23,6 +23,11 @@ form button { margin-top: 16px; }
 #history-area { border: 0; padding: 0; margin: 0 0 16px; display: flex; gap: 16px; flex-wrap: wrap; }
 #history-area legend { font-weight: 600; margin-bottom: 8px; }
 #history-area label { display: flex; align-items: center; gap: 6px; margin: 0; font-weight: 400; }
+.scope-filters { display: flex; align-items: end; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.scope-filters > div { flex: 1 1 220px; }
+.scope-filters label { margin-top: 0; }
+.scope-filters select { width: 100%; font: inherit; padding: 9px; border: 1px solid #929aa3; border-radius: 4px; background: #fff; color: #202428; }
+.scope-filters > label { display: flex; align-items: center; gap: 8px; padding-bottom: 9px; font-weight: 400; }
 #page-links, #page-links-top { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 #page-links button, #page-links-top button { min-width: 44px; min-height: 44px; padding: 8px; }
 [aria-current=page] { background: #dcecf2; border: 2px solid #16779c; font-weight: 700; }

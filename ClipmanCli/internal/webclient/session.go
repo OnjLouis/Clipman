@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,10 +40,28 @@ type Row struct {
 }
 
 type Page struct {
-	Rows   []Row `json:"rows"`
-	Total  int   `json:"total"`
-	Offset int   `json:"offset"`
-	Size   int   `json:"size"`
+	Rows    []Row    `json:"rows"`
+	Total   int      `json:"total"`
+	Offset  int      `json:"offset"`
+	Size    int      `json:"size"`
+	Folders []Folder `json:"folders"`
+	Devices []Folder `json:"devices"`
+	Pinned  int      `json:"pinned"`
+	Newest  int64    `json:"newest"`
+	Oldest  int64    `json:"oldest"`
+}
+
+type Folder struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+type Scope struct {
+	Query                                     string
+	Area                                      string
+	Group                                     string
+	Device                                    string
+	PinnedOnly, GroupUngrouped, DeviceUnnamed bool
 }
 
 type Session struct {
@@ -120,21 +139,36 @@ func (s *Session) Page(query string, offset int) Page {
 }
 
 func (s *Session) PageForArea(query string, offset int, area string) Page {
-	result := Page{Rows: []Row{}, Size: PageSize}
+	return s.PageForScope(offset, Scope{Query: query, Area: area})
+}
+
+func (s *Session) PageForScope(offset int, scope Scope) Page {
+	result := Page{Rows: []Row{}, Folders: []Folder{}, Devices: []Folder{}, Size: PageSize}
 	if s == nil || s.state == nil {
 		return result
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
+	query := strings.ToLower(strings.TrimSpace(scope.Query))
 	if offset < 0 {
 		offset = 0
 	}
 	entries := operation.View(*s.state.View, operation.History, true)
 	matches := entries[:0]
 	for _, e := range entries {
-		if area == "rich" && entryRichPayload(e) == nil || area != "rich" && !agent.Eligible(e) {
+		if scope.Area == "rich" && entryRichPayload(e) == nil || scope.Area != "rich" && !agent.Eligible(e) {
 			continue
 		}
-		if area == "links" && !isLinkOnlyText(e.Text) || area == "text" && isLinkOnlyText(e.Text) {
+		if scope.Area == "links" && !isLinkOnlyText(e.Text) || scope.Area == "text" && isLinkOnlyText(e.Text) {
+			continue
+		}
+		if scope.GroupUngrouped && strings.TrimSpace(e.Group) != "" ||
+			!scope.GroupUngrouped && scope.Group != "" && !strings.EqualFold(strings.TrimSpace(e.Group), scope.Group) {
+			continue
+		}
+		if scope.DeviceUnnamed && strings.TrimSpace(e.SourceMachine) != "" ||
+			!scope.DeviceUnnamed && scope.Device != "" && !strings.EqualFold(strings.TrimSpace(e.SourceMachine), scope.Device) {
+			continue
+		}
+		if scope.PinnedOnly && !e.Pinned {
 			continue
 		}
 		if query != "" && !strings.Contains(strings.ToLower(e.Text), query) && !strings.Contains(strings.ToLower(e.Name), query) && !strings.Contains(strings.ToLower(e.Group), query) {
@@ -156,7 +190,7 @@ func (s *Session) PageForArea(query string, offset int, area string) Page {
 		name, _ := preview(e.Name, 300)
 		device, _ := preview(e.SourceMachine, 200)
 		group, _ := preview(e.Group, 200)
-		row := Row{ID: e.ID, Text: text, Name: name, Device: device, Group: group, Pinned: e.Pinned, Created: e.CreatedUnixMs, Truncated: truncated, Rich: area == "rich"}
+		row := Row{ID: e.ID, Text: text, Name: name, Device: device, Group: group, Pinned: e.Pinned, Created: e.CreatedUnixMs, Truncated: truncated, Rich: scope.Area == "rich"}
 		if row.Rich {
 			payload := entryRichPayload(e)
 			row.RTFOnly = payload.HtmlFragment == ""
@@ -164,7 +198,57 @@ func (s *Session) PageForArea(query string, offset int, area string) Page {
 		}
 		result.Rows = append(result.Rows, row)
 	}
+	eligible := eligibleEntries(entries, scope.Area)
+	result.Folders = folderCounts(eligible, func(e model.Entry) string { return e.Group })
+	result.Devices = folderCounts(eligible, func(e model.Entry) string { return e.SourceMachine })
+	for _, e := range eligible {
+		if e.Pinned {
+			result.Pinned++
+		}
+		if result.Newest == 0 || e.CreatedUnixMs > result.Newest {
+			result.Newest = e.CreatedUnixMs
+		}
+		if result.Oldest == 0 || e.CreatedUnixMs < result.Oldest {
+			result.Oldest = e.CreatedUnixMs
+		}
+	}
 	return result
+}
+
+func eligibleEntries(entries []model.Entry, area string) []model.Entry {
+	result := make([]model.Entry, 0, len(entries))
+	for _, e := range entries {
+		if area == "rich" && entryRichPayload(e) != nil || area != "rich" && agent.Eligible(e) {
+			if area != "links" || isLinkOnlyText(e.Text) {
+				if area != "text" || !isLinkOnlyText(e.Text) {
+					result = append(result, e)
+				}
+			}
+		}
+	}
+	return result
+}
+
+func folderCounts(entries []model.Entry, value func(model.Entry) string) []Folder {
+	counts := make(map[string]int)
+	for _, e := range entries {
+		counts[strings.TrimSpace(value(e))]++
+	}
+	folders := make([]Folder, 0, len(counts))
+	for name, count := range counts {
+		folders = append(folders, Folder{Name: name, Count: count})
+	}
+	sort.Slice(folders, func(i, j int) bool {
+		left, right := folders[i].Name, folders[j].Name
+		if left == "" {
+			return false
+		}
+		if right == "" {
+			return true
+		}
+		return strings.ToLower(left) < strings.ToLower(right)
+	})
+	return folders
 }
 
 var trailingLinkRole = regexp.MustCompile(`(?i)^(\S+)\s+link$`)
@@ -206,18 +290,22 @@ func (s *Session) Copy(id string) (string, error) {
 }
 
 func (s *Session) Add(ctx context.Context, text, name string) error {
+	return s.AddInGroup(ctx, text, name, "")
+}
+
+func (s *Session) AddInGroup(ctx context.Context, text, name, group string) error {
 	if s == nil || s.engine == nil {
 		return errors.New("history is locked")
 	}
 	if strings.TrimSpace(text) == "" {
 		return errors.New("enter text or a link first")
 	}
-	if len(text) > MaxClipBytes || len(name) > 1024 {
-		return errors.New("clip or name exceeds the preview's size limit")
+	if len(text) > MaxClipBytes || len(name) > 1024 || len(group) > 1024 {
+		return errors.New("clip, name, or group exceeds the preview's size limit")
 	}
 	// Use the normal channel-aware mutation path, not a replacement snapshot.
 	state, err := s.engine.MutateView(ctx, s.device, func(db *model.Database) error {
-		operation.Put(db, text, name, "", s.device, "ignore", "", false, false, time.Now().UnixMilli())
+		operation.Put(db, text, name, group, s.device, "ignore", "", false, false, time.Now().UnixMilli())
 		return nil
 	})
 	if err != nil {

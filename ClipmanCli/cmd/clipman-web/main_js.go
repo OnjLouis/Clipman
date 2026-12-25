@@ -15,9 +15,10 @@ import (
 )
 
 type request struct {
-	ID                                                                               int `json:"id"`
-	Action, Token, Password, Device, Endpoint, Key, Text, Name, Query, EntryID, Area string
-	Offset                                                                           int
+	ID                                                                                                              int `json:"id"`
+	Action, Token, Password, Device, Endpoint, Key, Text, Name, Query, EntryID, Area, Group, DeviceScope, ClipGroup string
+	Offset                                                                                                          int
+	PinnedOnly, GroupUngrouped, DeviceUnnamed                                                                       bool
 }
 type result struct {
 	ID    int                     `json:"id"`
@@ -92,7 +93,7 @@ func main() {
 				if session == nil {
 					err = errors.New("history is locked")
 				} else {
-					err = session.Add(ctx, r.Text, r.Name)
+					err = session.AddInGroup(ctx, r.Text, r.Name, r.ClipGroup)
 				}
 			default:
 				err = errors.New("unsupported action")
@@ -100,7 +101,11 @@ func main() {
 			if err != nil {
 				out.Error = err.Error()
 			} else if session != nil && r.Action != "copy" && r.Action != "rich" {
-				page := session.PageForArea(r.Query, r.Offset, r.Area)
+				page := session.PageForScope(r.Offset, webclient.Scope{
+					Query: r.Query, Area: r.Area, Group: r.Group, Device: r.DeviceScope,
+					PinnedOnly: r.PinnedOnly, GroupUngrouped: r.GroupUngrouped,
+					DeviceUnnamed: r.DeviceUnnamed,
+				})
 				out.Page = &page
 			}
 			data, _ := json.Marshal(out)
