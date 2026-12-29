@@ -838,21 +838,26 @@
       <li>Make sure Dropbox keeps this folder on your PC rather than only online. Open the folder's context menu with the <kbd>Applications</kbd> key and choose Dropbox's “Make available offline” option if it is offered. On Windows 11 you may first need to choose “Show more options”.</li>
     </ol>
 
-    <h4>Step 2: Back up your existing history</h4>
-    <p>If Clipman on this PC already has entries you want to keep, open the history window, press <kbd>Ctrl+E</kbd>, choose the <code>.clipdb</code> format, and save the file to your Documents folder, not the shared folder.</p>
+    <h4>Step 2: Put a password-protected copy of your history in Dropbox</h4>
+    <p>Clipman for Windows looks for a file called <code>clipman-history.clipdb</code> as soon as you choose the folder in Preferences. Prepare that file first, even if your history is empty.</p>
+    <p><strong>Already seeing “Clipman database not found”?</strong> If you chose an empty folder, choose “Yes” and browse back to the folder containing your original <code>clipman-history.clipdb</code>. Check that your usual clips are there before continuing.</p>
+    <p><strong>Joining an existing shared history?</strong> If another device has already set up the folder, wait for Dropbox to download <code>clipman-history.clipdb</code>. Leave that file in place. Back up any history you want to keep on this PC as described in <a href="#before-you-sync">Before you start</a>, then go to Step 3.</p>
+    <ol>
+      <li>On the first PC, open the history window and press <kbd>Ctrl+E</kbd>. Choose “Clipman compressed database” and save the file as <code>clipman-history.clipdb</code> in a new, private folder outside Dropbox.</li>
+      <li>If your history already has a password, choose “Use current history password” and enter it. Otherwise, choose “Use a new export password” and enter it twice. This is the password you will use on all your devices.</li>
+      <li>Wait for the export to finish. In File Explorer, select the exported file and press <kbd>Ctrl+C</kbd>. Open <code>Clipman Shared</code> in Dropbox and press <kbd>Ctrl+V</kbd>. If Windows asks to replace an existing file, cancel the copy. Keep the export outside Dropbox as your backup.</li>
+    </ol>
 
     <h4>Step 3: Point Clipman on the PC at the shared folder</h4>
     <ol>
       <li>Open Preferences and press <kbd>Ctrl+4</kbd> for the “Storage and Password” tab.</li>
       <li>Check that “Storage type” is set to “Local or shared folder”.</li>
-      <li>Go to the “Data folder” field (<kbd>Alt+D</kbd>). Either type the full path of your new folder, such as <code>C:\Users\YourName\Dropbox\Clipman Shared</code>, or activate the “Browse” button and choose it. Choose the folder itself, not a file inside it.</li>
-      <li>Type your history password in the “History password” field and again in the “Confirm password” field.</li>
+      <li>Go to “Data folder” with <kbd>Alt+D</kbd>. Make a note of the original folder in case you need to go back. Activate “Browse” and choose the <code>Clipman Shared</code> folder containing <code>clipman-history.clipdb</code>.</li>
+      <li>If Clipman asks you to unlock the history, enter the password for the shared file. If you see “Clipman database not found”, check that Dropbox has finished downloading the file and that its name is exactly <code>clipman-history.clipdb</code>. Choose “Yes” to browse to the folder containing it.</li>
       <li>Check the option “Remember history password on this computer” if you want Clipman to start without asking.</li>
-      <li>Close Preferences with <kbd>Escape</kbd>. Your changes are saved as the window closes.</li>
+      <li>Press <kbd>Escape</kbd> to close Preferences.</li>
     </ol>
-    <p>Clipman now keeps this PC's history in the Dropbox folder. A few files appear there, including <code>clipman-history.clipdb</code> and a settings file named after your computer. Leave them alone.</p>
-    <p>Open the history window. If your earlier entries are missing, press <kbd>Ctrl+I</kbd> and import the backup you made in Step 2. They are added to the shared history.</p>
-    <p>Before going on, give Dropbox a minute to upload the new files.</p>
+    <p>Open the history window and check that you can see the shared clips. On a second PC, press <kbd>Ctrl+I</kbd> if you want to add entries from that PC's backup. Wait for Dropbox to finish syncing before connecting another device.</p>
 
     <h4>Step 4: Make sure the iPhone can see Dropbox in the Files app</h4>
     <ol>
