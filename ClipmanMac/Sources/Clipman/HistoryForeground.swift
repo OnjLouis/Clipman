@@ -327,14 +327,15 @@ final class HistoryForeground: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     private func showPreferencesWindow(_ value: PreferencesPresentation) {
+        let settings = value.payload.settings
         if preferencesWindow == nil {
             preferencesWindow = PreferencesWindowController(
-                settings: value.settings, historyIsEncrypted: value.encrypted,
+                settings: settings, historyIsEncrypted: value.encrypted,
                 rememberedPasswordExists: value.rememberedPasswordExists, databasePasswordAvailable: value.passwordAvailable
             )
             preferencesWindow?.preferencesDelegate = self
         } else {
-            preferencesWindow?.update(settings: value.settings, historyIsEncrypted: value.encrypted,
+            preferencesWindow?.update(settings: settings, historyIsEncrypted: value.encrypted,
                                       rememberedPasswordExists: value.rememberedPasswordExists,
                                       databasePasswordAvailable: value.passwordAvailable)
         }
@@ -346,7 +347,7 @@ final class HistoryForeground: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func preferencesWindow(_ controller: PreferencesWindowController, didUpdate settings: ClipmanSettings,
                            passwordToSave: String?, completion: @escaping (Bool) -> Void) {
         savePreferencesCompletion = completion
-        send(.savePreferences(settings, password: passwordToSave))
+        send(.savePreferences(PreferencesPayload(settings), password: passwordToSave))
     }
 
     func preferencesWindowShowSyncRules(_ controller: PreferencesWindowController) {

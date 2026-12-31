@@ -15,7 +15,7 @@ private enum ExportPasswordChoice {
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, ClipStoreDelegate, FileHistoryStoreDelegate, ClipboardMonitorDelegate, HistoryWindowControllerDelegate, PreferencesWindowControllerDelegate, SecretsWindowControllerDelegate {
     private let settingsStore = SettingsStore()
     private let keychain = KeychainPasswordStore()
-    private let serverTokenKeychain = KeychainPasswordStore(service: "Clipman.server.token")
+    private let serverTokens = ServerTokenStore(keychain: KeychainPasswordStore(service: "Clipman.server.token"))
     private let monitor = ClipboardMonitor()
     private var clipMergeDetector = ClipMergeDetector()
     private let hotkeys = HotkeyManager()
@@ -99,8 +99,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             "Settings loaded.",
             details: "storageMode=\(settings.storageMode) monitoring=\(settings.monitoringEnabled) runAtLogin=\(settings.runAtStartup) rememberPassword=\(settings.rememberDatabasePassword)"
         )
-        migrateServerTokenToKeychainIfNeeded()
-        settings.serverToken = currentServerToken(for: settings)
+        do {
+            try migrateServerTokenToKeychainIfNeeded()
+        } catch {
+            RuntimeLogger.write("Could not migrate the legacy server token.", details: String(describing: type(of: error)))
+            showInformationalAlert(title: "Clipman could not migrate the server token",
+                                   message: "Check Keychain and settings folder access, then reopen Clipman. \(error.localizedDescription)")
+            NSApp.terminate(nil)
+            return
+        }
         sounds.useDataFolder(settingsStore.dataFolder(for: settings))
         migrateLegacyKeychainPasswordIfNeeded()
         let initialPassword = initialDatabasePassword()
@@ -918,7 +925,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         let databasePasswordAvailable = !currentDatabasePassword(for: settings.databasePath).isEmpty
         if historyProcess != nil {
             _ = presentInHistoryProcess(.preferences(PreferencesPresentation(
-                settings: settings, encrypted: encryptedHistoryExists(for: settings),
+                payload: PreferencesPayload(settings), encrypted: encryptedHistoryExists(for: settings),
                 rememberedPasswordExists: keychain.hasPassword(for: settings.databasePath),
                 passwordAvailable: databasePasswordAvailable
             )))
@@ -1401,6 +1408,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             return monitoring + "Storage unavailable."
         }
         if isServerStorageEnabled(settings) {
+            if settings.serverToken.isEmpty {
+                return monitoring + "Server token is missing. Import the server connection file in Preferences."
+            }
             let status = store.serverSyncStatus()
             if !serverSyncWarning.isEmpty || status.consecutiveFailures > 0 {
                 return monitoring + "Server unavailable; using local cache."
@@ -2268,6 +2278,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
     }
 
     private func applyPreferences(_ settings: ClipmanSettings, passwordToSave: String?) -> Bool {
+        if isServerStorageEnabled(settings), ServerSettingsSanitizer.cleanToken(settings.serverToken).isEmpty {
+            showInformationalAlert(title: "Clipman could not save Preferences",
+                                   message: ServerTokenStore.TokenError.missing.localizedDescription)
+            return false
+        }
         let previousSettings = self.settings!
         clipMergeDetector.reset()
         let previousDatabasePath = previousSettings.databasePath
@@ -2290,7 +2305,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
             }
         }
         do {
-            try settingsStore.save(settings)
+            try serverTokens.save(settings, previous: previousSettings) { try settingsStore.save(settings) }
         } catch {
             if localDatabasesRekeyed {
                 try? LocalDatabasePasswordMigrator.migrate(
@@ -2301,11 +2316,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
                     to: previousPassword
                 )
             }
-            showInformationalAlert(title: "Clipman could not save Preferences", message: error.localizedDescription)
+            if let keychainError = error as? KeychainError {
+                RuntimeLogger.write("Could not save the server token in Keychain.", error: keychainError)
+                showInformationalAlert(title: "Clipman could not save the server token",
+                                       message: "Check Keychain access and try saving again. \(keychainError.localizedDescription)")
+            } else {
+                showInformationalAlert(title: "Clipman could not save Preferences", message: error.localizedDescription)
+            }
             return false
         }
         self.settings = settings
-        saveServerTokenForSettings(settings, previousSettings: previousSettings)
         if let passwordToSave, !passwordToSave.isEmpty {
             applyDatabasePassword(passwordToSave, for: settings.databasePath)
         } else if settings.rememberDatabasePassword,
@@ -2569,8 +2589,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         case .disableDeletionConfirmation: historyWindowDidDisableDeletionConfirmation(controller)
         case .captureHotkey(let active): hotkeys.setRemoteCapture(active)
         case .preferences: showPreferences(nil)
-        case .savePreferences(let settings, let password):
-            historyProcess?.send(.preferencesSaved(applyPreferences(settings, passwordToSave: password)))
+        case .savePreferences(let payload, let password):
+            historyProcess?.send(.preferencesSaved(applyPreferences(payload.settings, passwordToSave: password)))
         case .syncRules:
             historyProcess?.send(.syncRules(SyncRulesPresentation(
                 deviceName: store.syncRulesDeviceName(), readOnly: store.syncRulesReadOnly(),
@@ -2939,42 +2959,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Clip
         )
     }
 
-    private func serverTokenAccount(for settings: ClipmanSettings) -> String {
-        "server-token:" + settings.databasePath
-    }
-
-    private func currentServerToken(for settings: ClipmanSettings) -> String {
-        let plain = ServerSettingsSanitizer.cleanToken(settings.serverToken)
-        if !plain.isEmpty {
-            return plain
-        }
-        return ServerSettingsSanitizer.cleanToken(serverTokenKeychain.password(for: serverTokenAccount(for: settings)))
-    }
-
-    private func saveServerTokenForSettings(_ settings: ClipmanSettings, previousSettings: ClipmanSettings? = nil) {
-        let account = serverTokenAccount(for: settings)
-        let token = ServerSettingsSanitizer.cleanToken(settings.serverToken)
-        if token.isEmpty {
-            try? serverTokenKeychain.delete(for: account)
-        } else {
-            try? serverTokenKeychain.save(password: token, for: account)
-        }
-        if let previousSettings {
-            let previousAccount = serverTokenAccount(for: previousSettings)
-            if previousAccount != account {
-                try? serverTokenKeychain.delete(for: previousAccount)
+    private func migrateServerTokenToKeychainIfNeeded() throws {
+        if settings.serverToken.isEmpty {
+            do { settings.serverToken = try serverTokens.load(settings) }
+            catch {
+                RuntimeLogger.write("Could not read the server token from Keychain.", error: error)
+                showInformationalAlert(title: "Clipman could not read the server token",
+                                       message: "Check Keychain access and restart Clipman. \(error.localizedDescription)")
             }
-        }
-    }
-
-    private func migrateServerTokenToKeychainIfNeeded() {
-        let token = ServerSettingsSanitizer.cleanToken(settings.serverToken)
-        if token.isEmpty {
-            settings.serverToken = currentServerToken(for: settings)
             return
         }
-        saveServerTokenForSettings(settings)
-        try? settingsStore.save(settings)
+        try serverTokens.save(settings, previous: nil) { try settingsStore.save(settings) }
     }
 
     private func databasePasswordIdentityPath(for path: String) -> String {

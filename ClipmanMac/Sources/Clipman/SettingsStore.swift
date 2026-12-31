@@ -51,7 +51,8 @@ final class SettingsStore {
         }
         _ = repairInvalidHotkeys(&settings)
         _ = normalize(&settings)
-        try save(settings)
+        // A legacy plaintext token must reach Keychain before rewriting the file without it.
+        if settings.serverToken.isEmpty { try save(settings) }
         return settings
     }
 

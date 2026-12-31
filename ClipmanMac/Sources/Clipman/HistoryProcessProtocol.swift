@@ -47,7 +47,7 @@ enum HistoryCommand: Codable, Sendable, Equatable {
     case disableDeletionConfirmation
     case captureHotkey(Bool)
     case preferences
-    case savePreferences(ClipmanSettings, password: String?)
+    case savePreferences(PreferencesPayload, password: String?)
     case syncRules
     case saveSyncRules(SyncRulesDocument)
     case manual
@@ -173,8 +173,28 @@ struct SecretSummary: Codable, Sendable, Equatable {
     }
 }
 
+// ClipmanSettings deliberately omits credentials on disk. Carry the token separately
+// in both directions on the private pipe between the owner and Preferences.
+struct PreferencesPayload: Codable, Sendable, Equatable {
+    private let values: ClipmanSettings
+    private let token: String
+
+    init(_ settings: ClipmanSettings) {
+        var values = settings
+        values.serverToken = ""
+        self.values = values
+        token = settings.serverToken
+    }
+
+    var settings: ClipmanSettings {
+        var result = values
+        result.serverToken = token
+        return result
+    }
+}
+
 struct PreferencesPresentation: Codable, Sendable {
-    let settings: ClipmanSettings
+    let payload: PreferencesPayload
     let encrypted: Bool
     let rememberedPasswordExists: Bool
     let passwordAvailable: Bool

@@ -696,6 +696,16 @@ final class PreferencesWindowController: NSWindowController, HotkeyCaptureFieldD
             return
         }
         let selectedStorageMode = storedStorageMode(storageModePopup.titleOfSelectedItem ?? "")
+        let token = ServerSettingsSanitizer.cleanToken(serverTokenField.stringValue)
+        if selectedStorageMode == "Server", token.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Server token is missing"
+            alert.informativeText = "Import the server connection file or enter the server token before saving."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            serverTokenField.window?.makeFirstResponder(serverTokenField)
+            return
+        }
         let enteredPassword = passwordField.stringValue
         guard selectedStorageMode != "Server" || !enteredPassword.isEmpty || databasePasswordAvailable else {
             statusLabel.stringValue = "Clipman Server requires a unique history password before the connection can be saved."
@@ -732,7 +742,7 @@ final class PreferencesWindowController: NSWindowController, HotkeyCaptureFieldD
         settings.deviceName = requestedMachineName
         settings.storageMode = selectedStorageMode
         settings.serverUrl = normalizedServerURL
-        settings.serverToken = ServerSettingsSanitizer.cleanToken(serverTokenField.stringValue)
+        settings.serverToken = token
         serverUrlField.stringValue = settings.serverUrl
         serverTokenField.stringValue = settings.serverToken
         settings.monitoringEnabled = monitoringCheckbox.state == .on
